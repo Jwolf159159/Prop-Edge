@@ -1,0 +1,1925 @@
+"""
+PROPEDGE: SPORTS BETTING MODEL, COMPLETE IN ONE FILE
+
+FOR CLAUDE: START HERE
+This is a sports betting model for the NFL, NBA, MLB, college football and college basketball.
+It estimates team win chances and player prop chances, and checks matchups: what a defense allows
+most or least, against what a player does best.
+
+Set it up (needs code execution and network access to github.com):
+  1. python3 propedge_for_claude.txt        unpacks everything into ./propedge
+  2. cd propedge && pip install -r requirements.txt
+  3. python3 -m propedge update nfl nba     downloads data and fits; name only the sports needed
+  4. python3 -m propedge games nba
+     python3 -m propedge matchups nfl
+     python3 -m propedge prop nba --player "NAME" --stat rebounds --line 8.5 --side over --price 48 --other 54
+README.md has every command. Sport codes: nfl, nba, mlb, cfb, cbb.
+If downloads are blocked, say so. Explain the method from the code, but don't invent numbers.
+
+Rules for using it:
+  - Check injuries, weather and starting quarterbacks on the web first. The model can't see them.
+  - Get a real current price before calling anything a bet. Never make one up.
+  - final chance = market + 0.5 x (model - market). NFL team bets use 0 instead of 0.5.
+  - Kalshi cost = c + 0.07 x c x (1 - c). EV = final chance / cost - 1.
+  - Props need 3% EV and team bets 2%. Stake quarter-Kelly, 1 unit = 2% of bankroll, 1 unit at most.
+  - Most days should have few or no picks. Show the model chance, market chance, EV and units.
+
+What testing found:
+  - The matchup effect is real but small, about 2% to 8% depending on the sport and direction.
+  - Matchups did not improve team win picks.
+  - NFL team bets at half model weight lost 7.5% over 2,410 simulated bets at closing lines.
+  - Prop profit is untested, because no past prop prices were available.
+  - MLB data comes out after the season, so 2027 games need a live source.
+"""
+from pathlib import Path
+
+FILES = {}
+
+# ===== .gitignore =====
+FILES['.gitignore'] = r'''data/
+__pycache__/
+.pytest_cache/
+'''
+
+# ===== .pytest_cache/.gitignore =====
+FILES['.pytest_cache/.gitignore'] = r'''# Created by pytest automatically.
+*
+'''
+
+# ===== README.md =====
+FILES['README.md'] = r'''# propedge
+
+Win chances for teams and hit chances for player props in the NFL, NBA, MLB, college football and college basketball.
+The core is a matchup engine: it finds players who are strong at something facing a defense that gives up a lot of it.
+
+## Setup
+
+    pip install -r requirements.txt
+    python -m propedge update          # downloads data and fits all sports, a few minutes the first time
+
+Python 3.11 or newer. Run `update` (or `update nba nfl`) before each day's bets. Data comes from public GitHub releases, no key needed.
+
+## Daily use
+
+    python -m propedge games nba                      # win chances + team stat matchups, next slate
+    python -m propedge matchups nfl --date 2026-12-27 # strong player vs leaky (helps) or stingy (hurts) defense
+    python -m propedge matchups nba --stat threes
+    python -m propedge defense nba --stat threes --pos C   # who allows the most and fewest
+
+    # price one prop on Kalshi (cents; --other is the No price)
+    python -m propedge prop nba --player "Bam Adebayo" --stat rebounds --line 8.5 --side under --price 48 --other 54
+    # or at a sportsbook
+    python -m propedge prop nfl --player "Bijan Robinson" --stat rush_yds --line 79.5 --american --price -110 --other -110
+
+    python -m propedge bet nba --team "Denver Nuggets" --price 55 --other 47
+    python -m propedge backtest
+
+For a game not on the schedule, add `--home` and `--away`. MLB always needs those plus `--home-sp` and `--away-sp`
+(Retrosheet ids such as `salec001`).
+
+## How it works
+
+1. **Player baseline**: expected playing time (recent games count more) x per-chance rate (longer memory), blended with the position average when the sample is small.
+2. **Matchup**: what each defense allows to that position, compared with what those same players normally do. Facing a run of stars doesn't make a defense look bad.
+   The rank you see is plain allowed per game. The projection uses the opponent-adjusted number.
+3. **How much matchup matters** is learned separately for each stat. If it points the wrong way in the data, it is dropped.
+4. **Game environment**: expected team points from the team ratings.
+5. **Chance**: the projection plus the real game-to-game scatter for that stat.
+6. **Bet check**: final chance = market fair + 0.5 x (model - market fair), quarter-Kelly, 1 unit = 2% of bankroll, 1-unit cap. Props need 3% EV, teams 2%. Settings are in `propedge/config.py`.
+
+| Sport | Stats | Groups |
+|---|---|---|
+| NFL | pass yds/TDs, completions, INTs, rush yds/TDs, carries, receptions, rec yds/TDs | QB, RB, WR, TE |
+| CFB | pass yds/TDs, INTs, rush yds/TDs, receptions, rec yds/TDs | QB, RB, REC (inferred from usage) |
+| NBA, CBB | points, rebounds, assists, threes, steals, blocks, turnovers, PRA | G, F, C |
+| MLB | hits, total bases, HR, strikeouts, walks; pitcher Ks, walks, hits, outs | LHB, RHB (vs that starter), SP |
+
+## What the backtest found
+
+Win chances and prop chances were fit on earlier seasons and scored on the most recent ones. The matchup-spot numbers cover all
+seasons of data, using only what was known before each game. The NFL closing-line test covers 2012 on. Every number is in `results/`.
+
+- **The matchup idea is real, and modest.** Top-fifth players against the sixth of defenses allowing the most beat their projection by 2% to 5%, depending on the sport. Against the stingiest sixth they fell short by 2% to 8%.
+- **Being elite adds no extra boost.** Average players gained as much or more.
+- **It is weak for some stats.** It showed no reliable effect for NFL passing and receiving TDs or college passing yards and TDs.
+- **It did not improve team picks** in any sport by a meaningful amount, so it is shown for games but not used in win chances.
+- **The NFL team model lost to closing lines**: -7.5% ROI over 2,410 simulated bets at the 0.5 weight. Its weight is set to 0.
+
+## Limits
+
+- **No prop price history.** The props were tested against real results, not against real sportsbook lines. Nothing here shows a profit. Books also price in matchups.
+- **No injury news.** A player listed here may be out, and a missing star changes everyone's role. Check before betting.
+- **MLB data** comes from Retrosheet, which publishes after the season. A live feed is needed before Opening Day 2027.
+- NFL and college box scores leave out players with no stats, so projections assume the player gets on the field.
+
+## Data credits
+
+nflverse, SportsDataverse, and Retrosheet (www.retrosheet.org), whose data is free to use and copyrighted by them.
+'''
+
+# ===== propedge/__init__.py =====
+FILES['propedge/__init__.py'] = r'''"""propedge: team win chances and player prop chances from public data."""
+'''
+
+# ===== propedge/__main__.py =====
+FILES['propedge/__main__.py'] = r'''from .cli import main
+
+main()
+'''
+
+# ===== propedge/backtest.py =====
+FILES['propedge/backtest.py'] = r'''"""Honest test: fit on earlier seasons, score on seasons the model never saw."""
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+from .config import MIN_DEF_GAMES, MIN_EV_TEAM, RESULTS, SPORTS, STATS
+from .data import load
+from . import props, teams
+
+TEST_FROM = {"nfl": 2025, "cfb": 2025, "nba": 2026, "cbb": 2026, "mlb": 2025}
+
+
+def ll(p, w):
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return float(-np.where(w, np.log(p), np.log(1 - p)).mean())
+
+
+def novig(h, a):
+    dec = lambda m: np.where(m > 0, m / 100, 100 / np.abs(m)) + 1
+    x, y = 1 / dec(h), 1 / dec(a)
+    return x / (x + y)
+
+
+def team_test(g, sport):
+    g = g[g.home_pts.notna()]
+    tr = g[g.season < TEST_FROM[sport]]
+    te = g[(g.season >= TEST_FROM[sport]) & (g.home_pts != g.away_pts)].copy()
+    sig = teams.fit_sigma(tr[tr.season > g.season.min()])
+    te["p"], te["w"] = norm.cdf(te.exp_margin / sig), te.home_pts > te.away_pts
+    row = dict(sport=sport, games=len(te), accuracy=((te.p > .5) == te.w).mean(), log_loss=ll(te.p, te.w),
+               home_only_log_loss=ll(np.full(len(te), (tr.home_pts > tr.away_pts).mean()), te.w))
+    if "home_ml" in te:
+        q = te.dropna(subset=["home_ml", "away_ml"])
+        m = novig(q.home_ml, q.away_ml)
+        row.update(market_accuracy=((m > .5) == q.w).mean(), market_log_loss=ll(m, q.w),
+                   model_log_loss_same_games=ll(q.p, q.w), blend_log_loss=ll((m + q.p) / 2, q.w))
+    te["bin"] = pd.cut(np.maximum(te.p, 1 - te.p), [.5, .55, .6, .65, .7, .8, .9, 1])
+    te["fav_won"], te["fav_p"] = (te.p > .5) == te.w, np.maximum(te.p, 1 - te.p)
+    cal = te.groupby("bin", observed=True).agg(games=("w", "size"), predicted=("fav_p", "mean"),
+                                              actual=("fav_won", "mean")).reset_index().assign(sport=sport)
+    return row, cal
+
+
+def market_test(g):
+    """NFL only: does the model beat closing moneylines? Every season from 2012."""
+    q = g[g.home_pts.notna() & (g.home_pts != g.away_pts) & (g.season >= 2012)].dropna(subset=["home_ml", "away_ml"])
+    sig = teams.fit_sigma(g[(g.season < 2025) & g.home_pts.notna()])
+    p, w = norm.cdf(q.exp_margin / sig), (q.home_pts > q.away_pts).values
+    m = np.asarray(novig(q.home_ml, q.away_ml))
+    dec = lambda x: np.where(x > 0, x / 100, 100 / np.abs(x)) + 1
+    rows = []
+    for k in (0, .1, .25, .5, 1):
+        f = m + k * (p - m)
+        evh, eva = f * dec(q.home_ml) - 1, (1 - f) * dec(q.away_ml) - 1
+        side = np.where(evh >= eva, 1, 0)
+        bet = np.maximum(evh, eva) >= MIN_EV_TEAM
+        pay = np.where(side == 1, np.where(w, dec(q.home_ml) - 1, -1), np.where(w, -1, dec(q.away_ml) - 1))
+        n = bet.sum()
+        rows.append(dict(weight_on_model=k, games=len(q), log_loss=ll(f, w), bets=n,
+                         roi=pay[bet].mean() if n else np.nan, roi_se=pay[bet].std() / np.sqrt(n) if n else np.nan))
+    return pd.DataFrame(rows)
+
+
+def mismatch_test(S, sport):
+    """Does strong-offense-vs-weak-defense, stat by stat, improve the TEAM win model?"""
+    from .features import _ewm_state
+    from .config import PARAMS
+    cols = sorted({c for s, (c, _, _, _) in STATS[sport].items() if s not in ("pra",) and not s.startswith("pit_")})
+    d = S["df"][S["df"].pos != "SP"]
+    t = d.groupby(["season", "date", "game_id", "team", "opp"], as_index=False)[cols].sum().sort_values(["date", "game_id"])
+    t = t.reset_index(drop=True)
+    z = {}
+    for key in ("team", "opp"):
+        m, _, n = _ewm_state(t, [key, "season"], cols, PARAMS[sport]["hl_def"])
+        m = m.groupby([t[key], t.season]).shift(1).where(n > MIN_DEF_GAMES[sport])
+        mo = t.date.dt.to_period("M")
+        z[key] = (m - m.groupby(mo).transform("mean")) / m.groupby(mo).transform("std")
+    x = (z["team"] * z["opp"]).assign(game_id=t.game_id, team=t.team)
+    g = S["games"][S["games"].home_pts.notna()]
+    h = g.merge(x, left_on=["game_id", "home"], right_on=["game_id", "team"])
+    h = h.merge(x, left_on=["game_id", "away"], right_on=["game_id", "team"], suffixes=("", "_a"))
+    h = h.replace([np.inf, -np.inf], np.nan).dropna(subset=cols + [c + "_a" for c in cols])
+    X = h[cols].values - h[[c + "_a" for c in cols]].values
+    r = (h.home_pts - h.away_pts - h.exp_margin).values
+    tr = (h.season < TEST_FROM[sport]).values
+    b = np.linalg.solve(X[tr].T @ X[tr] + 50 * np.eye(len(cols)), X[tr].T @ r[tr])
+    sig = teams.fit_sigma(h[tr])
+    te = h[~tr]
+    w = (te.home_pts > te.away_pts).values
+    return dict(sport=sport, test_games=len(te), log_loss_ratings=ll(norm.cdf(te.exp_margin / sig), w),
+                log_loss_with_mismatches=ll(norm.cdf((te.exp_margin + X[~tr] @ b) / sig), w),
+                accuracy_ratings=((te.exp_margin > 0) == w).mean(),
+                accuracy_with_mismatches=((te.exp_margin + X[~tr] @ b > 0) == w).mean())
+
+
+def prop_test(S, sport):
+    rows, spots, cal = [], [], []
+    for st, (col, _, _, kind) in STATS[sport].items():
+        d = props.usable(props.frame(S["df"], S["hist"], st, sport, S["env"], S["hist_sp"]), st, sport)
+        d = d[d.f.notna() & (d.g >= MIN_DEF_GAMES[sport])].copy()
+        tr, te = d[d.season < TEST_FROM[sport]], d[d.season >= TEST_FROM[sport]].copy()
+        full = props.fit(tr, st, sport)
+        base = props.fit(tr, st, sport, ["log_proj", "log_env", "home"])
+        mu1, mu0 = props.mean_of(full, te), props.mean_of(base, te)
+        line = np.floor(mu0) + .5
+        over = te.y.values > line
+        p1, p0 = props.p_over(line, mu1, full["spread"]), props.p_over(line, mu0, base["spread"])
+        raw = props.fit_glm(tr)             # keep the unfloored strength for the report
+        rows.append(dict(sport=sport, stat=st, player_games=len(te), mae_model=np.abs(te.y - mu1).mean(),
+                         mae_no_matchup=np.abs(te.y - mu0).mean(), log_loss_model=ll(p1, over),
+                         log_loss_no_matchup=ll(p0, over), constant_log_loss=ll(np.full(len(te), over.mean()), over),
+                         matchup_strength=raw["b"][2], matchup_z=raw["b"][2] / raw["se"][2],
+                         pitcher_strength=raw["b"][3], pitcher_z=raw["b"][3] / raw["se"][3]))
+        cal.append(pd.DataFrame(dict(sport=sport, stat=st, p=p1, over=over)))
+        # The idea under test: strong player x defense that allows the most. All seasons, pre-game info only.
+        d["mu0"] = props.mean_of(base, d)
+        d["month"] = d.date.dt.to_period("M")
+        d["prank"] = d.groupby(["season", "month", "pos"]).proj.rank(pct=True)
+        rk = d.r if d.f_sp.isna().all() else d.r_sp.fillna(d.r)
+        hi, lo = (rk >= 5 / 6), (rk <= 1 / 6)     # top 5 of 30
+        for name, mask in {"elite player vs most allowed (top sixth)": (d.prank >= .8) & hi,
+                           "elite player vs fewest allowed (top sixth)": (d.prank >= .8) & lo,
+                           "any player vs most allowed (top sixth)": hi, "any player vs fewest allowed (top sixth)": lo}.items():
+            q = d[mask]
+            if len(q) < 30:
+                continue
+            # spread of the average, grouping teammates in one game together
+            r = (q.y - q.mu0).groupby([q.game_id, q.team]).sum()
+            se = np.sqrt((r ** 2).sum()) / q.mu0.sum()
+            line = np.floor(q.mu0) + .5
+            spots.append(dict(sport=sport, stat=st, spot=name, player_games=len(q), expected=q.mu0.mean(),
+                              actual=q.y.mean(), lift=q.y.sum() / q.mu0.sum() - 1, se=se,
+                              over_rate=(q.y > line).mean(),
+                              expected_over=props.p_over(line, q.mu0, base["spread"]).mean()))
+    return rows, spots, cal
+
+
+def run(sports=SPORTS):
+    RESULTS.mkdir(exist_ok=True)
+    T, C, R, S_, K, M = [], [], [], [], [], []
+    market = None
+    for sport in sports:
+        games, logs = load(sport)
+        S = props.prepare(games, logs, sport)
+        row, cal = team_test(S["games"], sport)
+        T.append(row)
+        C.append(cal)
+        M.append(mismatch_test(S, sport))
+        if sport == "nfl":
+            market = market_test(S["games"])
+        r, s, k = prop_test(S, sport)
+        R += r
+        S_ += s
+        K += k
+        print(f"{sport} done", flush=True)
+    k = pd.concat(K)
+    k["bin"] = pd.cut(np.maximum(k.p, 1 - k.p), [.5, .55, .6, .65, .7, .8, 1])
+    k["hit"], k["pp"] = (k.p > .5) == k.over, np.maximum(k.p, 1 - k.p)
+    pc = k.groupby(["sport", "bin"], observed=True).agg(props=("hit", "size"), predicted=("pp", "mean"),
+                                                       actual=("hit", "mean")).reset_index()
+    out = dict(team_model=pd.DataFrame(T), team_calibration=pd.concat(C), prop_model=pd.DataFrame(R),
+               matchup_spots=pd.DataFrame(S_), prop_calibration=pc,
+               team_mismatch=pd.DataFrame(M))
+    if market is not None:
+        out["nfl_vs_closing_line"] = market
+    for n, df in out.items():
+        df.to_csv(RESULTS / f"{n}.csv", index=False, float_format="%.4f")
+    return out
+'''
+
+# ===== propedge/betting.py =====
+FILES['propedge/betting.py'] = r'''"""Prices, expected value and stake size."""
+from .config import KELLY_FRACTION, MAX_UNITS, UNIT
+
+
+def cost_kalshi(cents):
+    """All-in cost of a $1 contract, trading fee included. Price in cents."""
+    c = cents / 100
+    return c + 0.07 * c * (1 - c)
+
+
+def price_from_cost(cost, venue):
+    """Worst price to accept for a given all-in cost."""
+    if venue == "kalshi":
+        return ((1.07 - (1.07 ** 2 - 0.28 * cost) ** .5) / 0.14) * 100
+    return -100 * cost / (1 - cost) if cost >= .5 else 100 * (1 - cost) / cost
+
+
+def cost_american(odds):
+    return 100 / (odds + 100) if odds > 0 else -odds / (-odds + 100)
+
+
+def fair_prob(price, other, venue):
+    """Market's chance for our side with the bookmaker's cut removed."""
+    imp = (lambda x: x / 100) if venue == "kalshi" else cost_american
+    if other is not None:
+        a, b = imp(price), imp(other)
+        return a / (a + b)
+    # Only one side known: assume a typical 4.5% sportsbook cut, none on an exchange price
+    return imp(price) if venue == "kalshi" else imp(price) / 1.045
+
+
+def evaluate(p_model, price, other=None, venue="kalshi", weight=0.5, min_ev=0.03, fair=None):
+    if venue == "kalshi" and not 0 < price < 100:
+        raise ValueError("Kalshi prices are in cents, between 1 and 99")
+    if venue == "american" and abs(price) < 100:
+        raise ValueError("American odds are +100 or more, or -100 or less")
+    fair = fair_prob(price, other, venue) if fair is None else fair
+    cost = cost_kalshi(price) if venue == "kalshi" else cost_american(price)
+    p = fair + weight * (p_model - fair)
+    ev = p / cost - 1
+    stake = max(0.0, KELLY_FRACTION * (p - cost) / (1 - cost)) / UNIT
+    ok = ev >= min_ev
+    return dict(model=p_model, market_fair=fair, final=p, cost=cost, ev=ev, qualifies=ok,
+                units=min(stake, MAX_UNITS) if ok else 0.0, max_price=price_from_cost(p / (1 + min_ev), venue), venue=venue)
+'''
+
+# ===== propedge/cli.py =====
+FILES['propedge/cli.py'] = r'''import argparse
+import sys
+
+import pandas as pd
+
+from .config import MIN_EV_PROP, MIN_EV_TEAM, PROP_WEIGHT, SPORTS, STATS, TEAM_WEIGHT
+from . import betting
+
+
+def ordinal(n):
+    n = int(n)
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def show(e):
+    print(f"  Model {e['model']:.1%} | market fair {e['market_fair']:.1%} | final estimate {e['final']:.1%}")
+    limit = f"{int(e['max_price'])} cents" if e["venue"] == "kalshi" else f"{e['max_price']:+.0f}"
+    print(f"  All-in cost {e['cost']:.3f} | EV {e['ev']:+.1%} | worst price to take: {limit}")
+    print(f"  {'QUALIFIES: %.2f units' % e['units'] if e['qualifies'] else 'PASS'}")
+
+
+def custom_day(a, games):
+    row = dict(game_id="custom", season=int(a.season or games.season.max()), home=a.home, away=a.away, neutral=int(a.neutral),
+               date=pd.Timestamp(a.date) if a.date else games.date.max() + pd.Timedelta(days=1))
+    if a.sport == "mlb":
+        row.update(home_sp=a.home_sp or "", away_sp=a.away_sp or "")
+    known = set(games.home) | set(games.away)
+    for t in (a.home, a.away):
+        if t not in known:
+            near = [k for k in sorted(known) if t.lower() in k.lower()]
+            sys.exit(f"Unknown team '{t}'. Did you mean: {', '.join(near[:8]) or 'see data/cache'}")
+    return pd.DataFrame([row])
+
+
+def get_day(a):
+    from .data import load
+    from .predict import slate
+    games, _ = load(a.sport)
+    if getattr(a, "home", None) and getattr(a, "away", None):
+        return custom_day(a, games)
+    d = slate(games, a.date)
+    if d.empty:
+        sys.exit("No scheduled games found for that date. Run 'update', or give --home and --away.")
+    return d
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="propedge", description="Team win and player prop chances, with a matchup engine.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, help, slate=True):
+        p = sub.add_parser(name, help=help)
+        if slate:
+            p.add_argument("sport", choices=SPORTS)
+            p.add_argument("--date", help="YYYY-MM-DD (default: next day with games)")
+            p.add_argument("--home"), p.add_argument("--away")
+            p.add_argument("--neutral", action="store_true")
+            p.add_argument("--season"), p.add_argument("--home-sp"), p.add_argument("--away-sp")
+        return p
+
+    p = add("update", "download the latest data and refit", False)
+    p.add_argument("sports", nargs="*", default=[])
+    add("games", "win chances and team matchups")
+    p = add("matchups", "strong players facing defenses that give up (or shut down) what they do")
+    p.add_argument("--stat"), p.add_argument("--top", type=int, default=25), p.add_argument("--csv")
+    p = add("prop", "chance and EV for one player prop")
+    p.add_argument("--player", required=True), p.add_argument("--stat", required=True)
+    p.add_argument("--line", type=float, required=True)
+    p.add_argument("--side", choices=["over", "under"], default="over")
+    p.add_argument("--price", type=float, help="Kalshi cents, or American odds with --american")
+    p.add_argument("--other", type=float, help="price of the other side (removes the vig properly)")
+    p.add_argument("--american", action="store_true")
+    p.add_argument("--fair", type=float, help="market fair chance in percent, if you worked it out elsewhere")
+    p = add("bet", "EV for a team moneyline")
+    p.add_argument("--team", required=True), p.add_argument("--price", type=float, required=True)
+    p.add_argument("--other", type=float), p.add_argument("--american", action="store_true"), p.add_argument("--fair", type=float)
+    p = add("defense", "rank every defense by what it allows")
+    p.add_argument("--stat", required=True), p.add_argument("--pos", required=True), p.add_argument("--top", type=int, default=10)
+    p = add("backtest", "score the models on seasons they never saw", False)
+    p.add_argument("sports", nargs="*", default=[])
+    a = ap.parse_args(argv)
+    pd.set_option("display.width", 200, "display.max_columns", 30, "display.max_rows", 400)
+
+    if a.cmd in ("update", "backtest"):
+        bad = [s for s in a.sports if s not in SPORTS]
+        if bad:
+            sys.exit(f"Unknown sport {bad[0]}. Choose from {', '.join(SPORTS)}")
+    if getattr(a, "stat", None) and a.stat not in STATS[a.sport]:
+        sys.exit(f"{a.sport} stats: {', '.join(STATS[a.sport])}")
+
+    if a.cmd == "update":
+        from .data import load
+        from .predict import train
+        for s in a.sports or SPORTS:
+            try:
+                g, logs = load(s, refresh=True)
+            except OSError as e:
+                print(f"{s}: download failed ({e}). Run 'update {s}' again in a few minutes; finished files are kept.")
+                continue
+            train(s)
+            print(f"{s}: {len(logs):,} player games, latest {logs.date.max():%Y-%m-%d}")
+    elif a.cmd == "backtest":
+        from .backtest import run
+        for n, d in run(a.sports or SPORTS).items():
+            print(f"\n{n}\n{d.round(3).to_string(index=False)}")
+    elif a.cmd == "games":
+        from .predict import game_table, team_edges, team_ranks
+        day, r = get_day(a), team_ranks(a.sport)
+        for g in game_table(a.sport, day).itertuples():
+            print(f"\n{g.away} at {g.home}{' (neutral)' if g.neutral else ''}  {g.date:%a %b %d}")
+            print(f"  {g.home} {g.p_home:.0%}, {g.away} {1 - g.p_home:.0%} | projected {g.away} {g.exp_away:.1f}, {g.home} {g.exp_home:.1f}")
+            for e in team_edges(a.sport, g.home, g.away, r):
+                print("   -", e)
+    elif a.cmd == "matchups":
+        from .predict import chance, label, players, spots
+        o, M = players(a.sport, get_day(a))
+        s = spots(o, a.sport)
+        if a.stat:
+            s = s[s.stat == a.stat]
+        if s.empty:
+            print("No strong-player-versus-weak-defense spots on this slate.")
+            return
+        import numpy as np
+        s = s.assign(line=np.floor(s["mean"]) + .5)
+        s["p_over"] = [chance(r, M, r["line"]) for _, r in s.iterrows()]
+        t = pd.DataFrame({"player": s.player, "pos": s.pos, "team": s.team, "opp": s.opp, "stat": s.stat.map(label), "matchup": s.matchup,
+                          "player rank at pos": s.p_rank.astype(int),
+                          "opp allows (1=most)": s.rank_most.astype(int).astype(str) + " of " + s.teams.astype(int).astype(str),
+                          "projection": s["mean"].round(1), "effect": s.matchup_effect.map("{:+.0%}".format),
+                          "ref line": s.line, "P(over)": s.p_over.map("{:.0%}".format)})
+        print(t.head(a.top).to_string(index=False))
+        print("\nRef line is the .5 nearest the projection, not a sportsbook line. Confirm each player is active, then price it with 'prop'.")
+        if a.csv:
+            t.to_csv(a.csv, index=False)
+    elif a.cmd == "prop":
+        from .predict import chance, label, players
+        o, M = players(a.sport, get_day(a), include=a.player)
+        q = o[(o.stat == a.stat) & o.player.str.lower().str.contains(a.player.lower(), regex=False)]
+        if q.empty:
+            sys.exit("Player not found on this slate for that stat (check spelling, date and team).")
+        if q.player_id.nunique() > 1:
+            sys.exit("More than one match: " + ", ".join(q.player.unique()))
+        r = q.iloc[0]
+        po = chance(r, M, a.line)
+        push = (1 - po - (1 - chance(r, M, a.line - .5))) if a.line == int(a.line) else 0
+        p = po if a.side == "over" else 1 - po - push
+        print(f"{r.player} ({r.team}, {r.pos}) vs {r.opp}: {label(a.stat)} {a.side} {a.line:g}")
+        print(f"  Projection {r['mean']:.1f} (matchup effect {r.matchup_effect:+.0%})")
+        if r.p_rank == r.p_rank:
+            print(f"  He ranks {ordinal(r.p_rank)} at {r.pos} in projected {label(a.stat)}")
+        if r.rank_most == r.rank_most:
+            print(f"  {r.opp} allows the {ordinal(r.rank_most)} most to {r.pos} of {int(r.teams)} teams")
+        if r.missed_last:
+            print("  WARNING: did not play in his team's last game. Check his status.")
+        print(f"  Chance {p:.1%}" + (f" (push {push:.1%})" if push else ""))
+        if a.price is not None:
+            if push:
+                p = p / (1 - push)      # judge the bet on the outcomes that settle
+            show(betting.evaluate(p, a.price, a.other, "american" if a.american else "kalshi", PROP_WEIGHT, MIN_EV_PROP,
+                                  a.fair / 100 if a.fair else None))
+    elif a.cmd == "bet":
+        from .predict import game_table
+        g = game_table(a.sport, get_day(a))
+        g = g[(g.home == a.team) | (g.away == a.team)]
+        if g.empty:
+            sys.exit("That team isn't on this slate. Team names must match the 'games' output.")
+        g = g.iloc[0]
+        p = g.p_home if g.home == a.team else 1 - g.p_home
+        print(f"{g.away} at {g.home}: {a.team} to win")
+        show(betting.evaluate(p, a.price, a.other, "american" if a.american else "kalshi", TEAM_WEIGHT[a.sport], MIN_EV_TEAM,
+                              a.fair / 100 if a.fair else None))
+        if TEAM_WEIGHT[a.sport] == 0:
+            print("  Model weight is 0 here: it did not beat closing lines in testing. Give --fair from other books to shop for a better price.")
+    elif a.cmd == "defense":
+        from .config import PARAMS
+        from .data import load
+        from .features import _allowed, build, rank_table
+        _, logs = load(a.sport)
+        logs = logs[logs.season >= logs.season.max() - 1]
+        if a.pos not in STATS[a.sport][a.stat][2]:
+            sys.exit(f"Positions for {a.stat}: {', '.join(STATS[a.sport][a.stat][2])}")
+        t = rank_table(_allowed(build(logs, a.sport), "opp", a.sport), a.sport)
+        t = t[(t.stat == a.stat) & (t.pos == a.pos)].sort_values("rank_most")
+        t = t[["rank_most", "team", "games", "per_game", "adj_rank_most", "factor"]].round(2)
+        t.columns = ["rank", "team", "games", "allowed per game", "opponent-adjusted rank", "vs average"]
+        print("Allow the most:\n" + t.head(a.top).to_string(index=False))
+        print("\nAllow the fewest:\n" + t.tail(a.top).to_string(index=False))
+'''
+
+# ===== propedge/config.py =====
+FILES['propedge/config.py'] = r'''"""What each sport tracks. Edit here to add a stat or change a setting."""
+import datetime as dt
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RAW = ROOT / "data" / "raw"
+CACHE = ROOT / "data" / "cache"
+RESULTS = ROOT / "results"
+
+# stat: (column, opportunity column or None, positions, kind)
+# kind "count" uses a negative binomial, "yards" uses the observed spread of results
+_BALL = {s: (s, "minutes", ["G", "F", "C"], "count")
+         for s in ["points", "rebounds", "assists", "threes", "steals", "blocks", "turnovers", "pra"]}
+
+STATS = {
+    "nfl": {
+        "pass_yds": ("pass_yds", "pass_att", ["QB"], "yards"),
+        "pass_tds": ("pass_tds", "pass_att", ["QB"], "count"),
+        "completions": ("completions", "pass_att", ["QB"], "count"),
+        "interceptions": ("interceptions", "pass_att", ["QB"], "count"),
+        "rush_yds": ("rush_yds", "carries", ["QB", "RB"], "yards"),
+        "rush_tds": ("rush_tds", "carries", ["QB", "RB"], "count"),
+        "carries": ("carries", None, ["QB", "RB"], "count"),
+        "receptions": ("receptions", "targets", ["RB", "WR", "TE"], "count"),
+        "rec_yds": ("rec_yds", "targets", ["RB", "WR", "TE"], "yards"),
+        "rec_tds": ("rec_tds", "targets", ["RB", "WR", "TE"], "count"),
+    },
+    "cfb": {
+        "pass_yds": ("pass_yds", "pass_att", ["QB"], "yards"),
+        "pass_tds": ("pass_tds", "pass_att", ["QB"], "count"),
+        "interceptions": ("interceptions", "pass_att", ["QB"], "count"),
+        "rush_yds": ("rush_yds", "carries", ["QB", "RB"], "yards"),
+        "rush_tds": ("rush_tds", "carries", ["QB", "RB"], "count"),
+        "receptions": ("receptions", None, ["RB", "REC"], "count"),
+        "rec_yds": ("rec_yds", None, ["RB", "REC"], "yards"),
+        "rec_tds": ("rec_tds", None, ["RB", "REC"], "count"),
+    },
+    "nba": dict(_BALL),
+    "cbb": dict(_BALL),
+    "mlb": {
+        # Batters are grouped by the side they hit from against that day's starter.
+        "hits": ("hits", "pa", ["LHB", "RHB"], "count"),
+        "total_bases": ("total_bases", "pa", ["LHB", "RHB"], "count"),
+        "home_runs": ("home_runs", "pa", ["LHB", "RHB"], "count"),
+        "bat_strikeouts": ("bat_strikeouts", "pa", ["LHB", "RHB"], "count"),
+        "bat_walks": ("bat_walks", "pa", ["LHB", "RHB"], "count"),
+        # Starting pitchers: the "defense" is the lineup they face.
+        "pit_strikeouts": ("pit_strikeouts", "bf", ["SP"], "count"),
+        "pit_walks": ("pit_walks", "bf", ["SP"], "count"),
+        "pit_hits": ("pit_hits", "bf", ["SP"], "count"),
+        "pit_outs": ("pit_outs", None, ["SP"], "count"),
+    },
+}
+
+# hl_opp / hl_rate: half-life in games for playing time and for per-chance rate
+# k_rate: how many average games of league-typical play a player is blended with
+# hl_def / k_def: the same two ideas for what a defense allows
+PARAMS = {
+    "nfl": dict(hl_opp=4, hl_rate=12, k_rate=3, hl_def=10, k_def=6, active_days=16),
+    "cfb": dict(hl_opp=3, hl_rate=10, k_rate=3, hl_def=8, k_def=5, active_days=40),
+    "nba": dict(hl_opp=6, hl_rate=30, k_rate=4, hl_def=30, k_def=12, active_days=10),
+    "cbb": dict(hl_opp=5, hl_rate=20, k_rate=4, hl_def=20, k_def=8, active_days=14),
+    "mlb": dict(hl_opp=8, hl_rate=90, k_rate=25, hl_def=60, k_def=25, active_days=14),
+}
+
+_now = dt.date.today()
+_fall = _now.year if _now.month >= 8 else _now.year - 1        # football season is named for its first year
+_hoops = _now.year + 1 if _now.month >= 10 else _now.year      # basketball for its last
+SEASONS = {"nfl": range(2021, _fall + 1), "cfb": range(2023, _fall + 1), "nba": range(2023, _hoops + 1),
+           "cbb": range(2023, _hoops + 1), "mlb": range(2023, _now.year + 1)}
+SPORTS = list(STATS)
+# A defense is only ranked after this many games (also drops small-school one-off opponents)
+MIN_DEF_GAMES = {"nfl": 4, "cfb": 4, "nba": 10, "cbb": 6, "mlb": 20}
+
+# Betting rules, matching Justin's existing daily check
+MIN_EV_TEAM, MIN_EV_PROP = 0.02, 0.03
+# final chance = market fair + weight * (model - market fair)
+PROP_WEIGHT = 0.5
+# NFL is 0 because the backtest found any weight on this model made closing-line bets worse.
+# The other sports have no price history here, so 0.5 is the existing rule, not a tested number.
+TEAM_WEIGHT = {"nfl": 0.0, "cfb": 0.5, "nba": 0.5, "cbb": 0.5, "mlb": 0.5}
+KELLY_FRACTION, UNIT, MAX_UNITS = 0.25, 0.02, 1.0
+'''
+
+# ===== propedge/data.py =====
+FILES['propedge/data.py'] = r'''"""Download public data and put every sport in the same two tables: games and player logs."""
+import time
+import urllib.error
+import urllib.request
+
+import numpy as np
+import pandas as pd
+
+from .config import CACHE, RAW, SEASONS, STATS
+from .mlb_events import parse_file
+
+NFLV = "https://github.com/nflverse/nflverse-data/releases/download"
+SDV = "https://github.com/sportsdataverse/sportsdataverse-data/releases/download"
+CFBG = "https://raw.githubusercontent.com/sportsdataverse/cfbfastR-data/main/schedules/csv"
+RETRO = "https://raw.githubusercontent.com/chadwickbureau/retrosheet/master/seasons"
+ESPN = {"nba": ("espn_nba", "nba_schedule"), "cbb": ("espn_mens_college_basketball", "mbb_schedule")}
+
+
+def fetch(url, name, refresh=False):
+    """Download once; refresh=True gets it again. Returns None if the file doesn't exist upstream."""
+    path = RAW / name
+    if path.exists() and not refresh:
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(7):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                blob = r.read()
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code not in (429, 500, 502, 503) or attempt == 6:
+                raise
+            wait = e.headers.get("Retry-After", "")
+            time.sleep(min(120, int(wait) if wait.isdigit() else 5 * 2 ** attempt))
+        except urllib.error.URLError:
+            if attempt == 6:
+                raise
+            time.sleep(2 * 2 ** attempt)
+    path.write_bytes(blob)
+    return path
+
+
+def _newest(seasons, y):
+    return y >= max(seasons)
+
+
+def load_nfl(refresh):
+    g = pd.read_csv(fetch(f"{NFLV}/schedules/games.csv", "nfl_games.csv", refresh), low_memory=False)
+    g = g[g.season >= 2010]
+    games = pd.DataFrame(dict(
+        game_id=g.game_id, season=g.season, date=g.gameday, away=g.away_team, home=g.home_team,
+        away_pts=g.away_score, home_pts=g.home_score, neutral=(g.location == "Neutral").astype(int),
+        spread=g.spread_line, total=g.total_line, home_ml=g.home_moneyline, away_ml=g.away_moneyline))
+    parts = []
+    for y in SEASONS["nfl"]:
+        p = fetch(f"{NFLV}/stats_player/stats_player_week_{y}.parquet", f"nfl_p_{y}.parquet",
+                  refresh and _newest(SEASONS["nfl"], y))
+        if p:
+            parts.append(pd.read_parquet(p))
+    d = pd.concat(parts, ignore_index=True)
+    d = d[d.position.isin(["QB", "RB", "FB", "WR", "TE"])]
+    dates = games.set_index("game_id")
+    logs = pd.DataFrame(dict(
+        game_id=d.game_id, season=d.season, player_id=d.player_id, player=d.player_display_name,
+        pos=d.position.replace("FB", "RB"), team=d.team, opp=d.opponent_team, pass_yds=d.passing_yards,
+        pass_tds=d.passing_tds, completions=d.completions, interceptions=d.passing_interceptions,
+        pass_att=d.attempts, rush_yds=d.rushing_yards, rush_tds=d.rushing_tds, carries=d.carries,
+        receptions=d.receptions, targets=d.targets, rec_yds=d.receiving_yards, rec_tds=d.receiving_tds))
+    logs["date"] = logs.game_id.map(dates.date)
+    logs["home"] = (logs.team == logs.game_id.map(dates.home)).astype(int)
+    return games, logs
+
+
+def load_espn(sport, refresh):
+    tag, sname = ESPN[sport]
+    seasons = SEASONS[sport]
+    P, T = [], []
+    for y in seasons:
+        new = refresh and _newest(seasons, y)
+        p = fetch(f"{SDV}/{tag}_player_boxscores/player_box_{y}.parquet", f"{sport}_p_{y}.parquet", new)
+        t = fetch(f"{SDV}/{tag}_team_boxscores/team_box_{y}.parquet", f"{sport}_t_{y}.parquet", new)
+        if p and t:
+            P.append(pd.read_parquet(p))
+            T.append(pd.read_parquet(t))
+    t = pd.concat(T, ignore_index=True)
+    h = t[t.team_home_away == "home"]
+    games = pd.DataFrame(dict(game_id=h.game_id, season=h.season, date=h.game_date.astype(str),
+                              home=h.team_display_name, away=h.opponent_team_display_name,
+                              home_pts=h.team_score, away_pts=h.opponent_team_score))
+    s = fetch(f"{SDV}/{tag}_schedules/{sname}_{max(seasons)}.parquet", f"{sport}_s_{max(seasons)}.parquet", refresh)
+    games["neutral"] = 0
+    if s:
+        s = pd.read_parquet(s)
+        neutral = s.set_index("game_id").neutral_site
+        games["neutral"] = games.game_id.map(neutral[~neutral.index.duplicated()]).fillna(False).astype(int)
+        up = s[(s.status_type_state == "pre") & ~s.game_id.isin(games.game_id)]
+        up = pd.DataFrame(dict(game_id=up.game_id, season=up.season, date=up.game_date.astype(str),
+                               home=up.home_display_name, away=up.away_display_name,
+                               neutral=up.neutral_site.astype(int)))
+        games = pd.concat([games, up], ignore_index=True)
+    d = pd.concat(P, ignore_index=True)
+    d = d[d.minutes.fillna(0) > 0]
+    pos = d.athlete_position_abbreviation.replace({"PG": "G", "SG": "G", "SF": "F", "PF": "F"})
+    logs = pd.DataFrame(dict(
+        game_id=d.game_id, season=d.season, date=d.game_date.astype(str), player_id=d.athlete_id,
+        player=d.athlete_display_name, pos=pos, team=d.team_display_name, opp=d.opponent_team_display_name,
+        home=(d.home_away == "home").astype(int), minutes=d.minutes, points=d.points, rebounds=d.rebounds,
+        assists=d.assists, threes=d.three_point_field_goals_made, steals=d.steals, blocks=d.blocks,
+        turnovers=d.turnovers))
+    logs["pra"] = logs.points + logs.rebounds + logs.assists
+    return games, logs[logs.pos.isin(["G", "F", "C"])]
+
+
+def load_cfb(refresh):
+    G, P = [], []
+    for y in SEASONS["cfb"]:
+        new = refresh and _newest(SEASONS["cfb"], y)
+        g = fetch(f"{CFBG}/cfb_schedules_{y}.csv", f"cfb_g_{y}.csv", new)
+        p = fetch(f"{SDV}/espn_cfb_player_box/player_box_{y}.parquet", f"cfb_p_{y}.parquet", new)
+        if g:
+            G.append(pd.read_csv(g, low_memory=False))
+        if p:
+            P.append(pd.read_parquet(p))
+    g = pd.concat(G, ignore_index=True)
+    date = pd.to_datetime(g.start_date, utc=True, format="mixed").dt.tz_convert("America/New_York")
+    done = g.completed.astype(str).str.lower() == "true"
+    games = pd.DataFrame(dict(game_id=g.game_id, season=g.season, date=date.dt.strftime("%Y-%m-%d"),
+                              away=g.away_team, home=g.home_team, away_pts=g.away_points.where(done),
+                              home_pts=g.home_points.where(done), neutral=g.neutral_site.astype(bool).astype(int),
+                              home_div=g.home_division, away_div=g.away_division))
+    name = {**dict(zip(g.home_id, g.home_team)), **dict(zip(g.away_id, g.away_team))}
+    d = pd.concat(P, ignore_index=True)
+    d = d[d.category.isin(["passing", "rushing", "receiving"])]
+    att = d["completions/passingAttempts"].astype("string").str.split("/", expand=True)
+    d = d.assign(completions=pd.to_numeric(att[0], errors="coerce"), pass_att=pd.to_numeric(att[1], errors="coerce"))
+    ren = {"passingYards": "pass_yds", "passingTouchdowns": "pass_tds", "interceptions": "interceptions",
+           "rushingAttempts": "carries", "rushingYards": "rush_yds", "rushingTouchdowns": "rush_tds",
+           "receptions": "receptions", "receivingYards": "rec_yds", "receivingTouchdowns": "rec_tds"}
+    d = d.rename(columns=ren)
+    cols = ["completions", "pass_att"] + list(ren.values())
+    for c in cols:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    key = ["game_id", "season", "athlete_id", "athlete_name", "team_id"]
+    d = d.dropna(subset=["athlete_id"]).groupby(key, as_index=False)[cols].sum()
+    # The feed has no positions, so infer one from how each player is used that season.
+    use = d.groupby(["season", "athlete_id"])[["pass_att", "carries", "receptions"]].transform("sum")
+    pos = np.where(use.pass_att >= use.carries.clip(lower=8), "QB",
+                   np.where(use.carries > use.receptions, "RB", "REC"))
+    gm = games.drop_duplicates("game_id").set_index("game_id")
+    logs = d.rename(columns={"athlete_id": "player_id", "athlete_name": "player"}).assign(pos=pos)
+    logs["team"] = logs.team_id.map(name)
+    logs["home"] = (logs.team == logs.game_id.map(gm.home)).astype(int)
+    logs["opp"] = np.where(logs.home == 1, logs.game_id.map(gm.away), logs.game_id.map(gm.home))
+    logs["date"] = logs.game_id.map(gm.date)
+    logs = logs[logs.date.notna() & logs.team.notna()]
+    return games.drop_duplicates("game_id"), logs.drop(columns="team_id")
+
+
+def load_mlb(refresh):
+    G, B = [], []
+    for y in SEASONS["mlb"]:
+        t = fetch(f"{RETRO}/{y}/TEAM{y}", f"mlb/{y}/TEAM{y}", refresh and _newest(SEASONS["mlb"], y))
+        if not t:
+            continue
+        teams = [ln.split(",")[:2] for ln in t.read_text().splitlines() if ln and ln.split(",")[1] in "AN"]
+        hands, texts = {}, []
+        for code, lg in teams:
+            r = fetch(f"{RETRO}/{y}/{code}{y}.ROS", f"mlb/{y}/{code}.ROS")
+            e = fetch(f"{RETRO}/{y}/{y}{code}.EV{lg}", f"mlb/{y}/{code}.EV{lg}")
+            if r:
+                for ln in r.read_text(encoding="latin-1").splitlines():
+                    q = ln.split(",")
+                    if len(q) >= 5:
+                        hands[q[0]] = (q[3], q[4])
+            if e:
+                texts.append(e.read_text(encoding="latin-1"))
+        for txt in texts:
+            for game, b, p in parse_file(txt, hands):
+                game["season"] = y
+                G.append(game)
+                for r in b + p:
+                    B.append({**r, "game_id": game["game_id"], "season": y, "date": game["date"]})
+    games = pd.DataFrame(G).assign(neutral=0)
+    games.loc[games.home_pts == games.away_pts, ["home_pts", "away_pts"]] = np.nan
+    return games, pd.DataFrame(B)
+
+
+def load(sport, refresh=False, rebuild=False):
+    gp, lp = CACHE / f"{sport}_games.parquet", CACHE / f"{sport}_logs.parquet"
+    if gp.exists() and lp.exists() and not (refresh or rebuild):
+        return pd.read_parquet(gp), pd.read_parquet(lp)
+    fn = {"nfl": load_nfl, "cfb": load_cfb, "mlb": load_mlb}.get(sport)
+    games, logs = fn(refresh) if fn else load_espn(sport, refresh)
+    need = {c for s in STATS[sport].values() for c in s[:2] if c}
+    for c in need:
+        logs[c] = pd.to_numeric(logs[c], errors="coerce").fillna(0).astype(float)
+    logs["player_id"] = logs.player_id.astype(str)
+    for df in (games, logs):
+        df["game_id"] = df.game_id.astype(str)
+        df["date"] = pd.to_datetime(df.date)
+    games = games.sort_values(["date", "game_id"]).reset_index(drop=True)
+    logs = logs.sort_values(["date", "game_id", "player_id"]).reset_index(drop=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    games.to_parquet(gp)
+    logs.to_parquet(lp)
+    return games, logs
+'''
+
+# ===== propedge/features.py =====
+FILES['propedge/features.py'] = r'''"""Pre-game numbers for every player and every defense. Each row only uses earlier dates."""
+import numpy as np
+import pandas as pd
+
+from .config import MIN_DEF_GAMES, PARAMS, STATS
+
+
+def _ewm_state(df, keys, cols, hl):
+    """Decayed mean and decayed game count of earlier rows within each group, plus the current values."""
+    g = df.groupby(keys, sort=False, observed=True)
+    mean = g[cols].ewm(halflife=hl, adjust=True).mean()
+    mean.index = mean.index.get_level_values(-1)
+    mean = mean.reindex(df.index)
+    n = g.cumcount() + 1
+    a = 0.5 ** (1 / hl)
+    w = (1 - a ** n) / (1 - a)
+    return mean, w, n
+
+
+def player_state(logs, sport):
+    """Per-player rolling opportunity and rate, as they stood after each game."""
+    P = PARAMS[sport]
+    logs = logs.sort_values(["date", "game_id", "player_id"]).reset_index(drop=True)
+    cols = sorted({c for s in STATS[sport].values() for c in s[:2] if c})
+    logs["one"] = 1.0
+    if sport == "mlb":   # a hitter keeps one history no matter which side he hits from
+        logs["role"] = np.where(logs.pos == "SP", "SP", "BAT")
+        keys = ["player_id", "role"]
+    else:
+        keys = ["player_id"]
+    fast, _, n = _ewm_state(logs, keys, cols, P["hl_opp"])
+    slow, w, _ = _ewm_state(logs, keys, cols, P["hl_rate"])
+    return logs, keys, fast, slow, w, n
+
+
+def pos_means(logs, cols):
+    """League average per game by position using only earlier dates."""
+    d = logs.groupby(["pos", "date"], observed=True)[cols + ["one"]].sum().sort_index()
+    c = d.groupby(level=0).cumsum()
+    prev = c.groupby(level=0).shift(1)
+    prev = prev.groupby(level=0).bfill()     # first day of data only
+    return prev[cols].div(prev.one, axis=0)
+
+
+def project(stat, sport, fast, slow, w, pm):
+    """Expected stat = expected opportunity x blended rate."""
+    col, opp, _, _ = STATS[sport][stat]
+    k = PARAMS[sport]["k_rate"]
+    if opp is None:
+        # Weight recent games, then blend with the position average while the sample is small.
+        m = 0.5 * fast[col] + 0.5 * slow[col]
+        return (w * m + k * 0.5 * pm[col]) / (w + k * 0.5), pd.Series(1.0, index=w.index)
+    rate = (w * slow[col] + k * pm[col]) / (w * slow[opp] + k * pm[opp])
+    n0 = 1.0
+    o = (w * fast[opp] + n0 * pm[opp]) / (w + n0)
+    return o * rate, o
+
+
+def build(logs, sport):
+    """Baseline projection for each past player-game (column b_<stat>)."""
+    logs, keys, fast, slow, w, n = player_state(logs, sport)
+    cols = list(fast.columns)
+    g = logs.groupby(keys, sort=False, observed=True)
+    pf = fast.groupby([logs[k] for k in keys], sort=False).shift(1)
+    ps = slow.groupby([logs[k] for k in keys], sort=False).shift(1)
+    pw = w.groupby([logs[k] for k in keys], sort=False).shift(1).fillna(0)
+    pm = pos_means(logs, cols)
+    pm = pm.reindex(pd.MultiIndex.from_frame(logs[["pos", "date"]]))
+    pm.index = logs.index
+    pf, ps = pf.fillna(pm), ps.fillna(pm)
+    out = logs.copy()
+    out["n_prev"] = g.cumcount()
+    for st in STATS[sport]:
+        out["b_" + st], out["o_" + st] = project(st, sport, pf, ps, pw, pm)
+    return out
+
+
+def _allowed(df, key, sport):
+    """After each game: how much each defense allows vs what those players normally produce."""
+    P = PARAMS[sport]
+    recs = []
+    for st, (col, _, positions, _) in STATS[sport].items():
+        d = df[df.pos.isin(positions) & (df[key] != "")]
+        t = d.groupby([key, "season", "pos", "date"], observed=True).agg(y=(col, "sum"), b=("b_" + st, "sum")).reset_index()
+        t["stat"] = st
+        recs.append(t.rename(columns={key: "team"}))
+    t = pd.concat(recs, ignore_index=True).sort_values(["stat", "team", "season", "pos", "date"]).reset_index(drop=True)
+    grp = ["stat", "team", "season", "pos"]
+    m, w, n = _ewm_state(t, grp, ["y", "b"], P["hl_def"])
+    t["per_game"] = t.groupby(grp, sort=False).y.cumsum() / n
+    t["games"] = n
+    t["adj"] = (w * m.y + P["k_def"] * m.b) / (w * m.b + P["k_def"] * m.b).clip(lower=1e-6)
+    return t
+
+
+def rank_table(t, sport, asof=None, min_games=None):
+    """Latest value per team, ranked. rank_most 1 = allows the most."""
+    if asof is not None:
+        t = t[t.date < pd.Timestamp(asof)]
+    last = t[t.season == t.season.max()].groupby(["stat", "pos", "team"], observed=True).tail(1).copy()
+    need = MIN_DEF_GAMES[sport] if min_games is None else min_games
+    last = last[last.games >= need].copy()
+    g = last.groupby(["stat", "pos"], observed=True)
+    last["factor"] = last.adj / g.adj.transform("mean")
+    last["rank_most"] = g.per_game.rank(ascending=False, method="min").astype(int)
+    last["adj_rank_most"] = g.factor.rank(ascending=False, method="min").astype(int)
+    last["teams"] = g.per_game.transform("size")
+    return last
+
+
+def matchup_history(df, sport, key="opp", min_games=None):
+    """Pre-game factor and rank of the opposing defense for every past player-game."""
+    t = _allowed(df, key, sport)
+    need = MIN_DEF_GAMES[sport] if min_games is None else min_games
+    out = {}
+    for st, (_, _, positions, _) in STATS[sport].items():
+        s = t[t.stat == st]
+        for pos in positions:
+            for season, q in s[s.pos == pos].groupby("season"):
+                dates = pd.DatetimeIndex(sorted(q.date.unique()))
+                sh = lambda c: q.pivot_table(index="date", columns="team", values=c).reindex(dates).ffill().shift(1)
+                adj, raw, gm = sh("adj"), sh("per_game"), sh("games")
+                ok = gm >= need
+                fac = adj.div(adj.where(ok).mean(axis=1), axis=0)
+                rk = raw.where(ok).rank(axis=1, pct=True)          # 1.0 = allows the most
+                z = pd.DataFrame({"f": fac.stack(future_stack=True), "r": rk.stack(future_stack=True),
+                                  "g": gm.stack(future_stack=True)})
+                z.index.names = ["date", "team"]
+                out[(st, pos, season)] = z
+    frames = []
+    for (st, pos, season), z in out.items():
+        frames.append(z.reset_index().assign(stat=st, pos=pos))
+    h = pd.concat(frames, ignore_index=True)
+    return h, t
+
+
+def attach(df, hist, stat, key="opp", sfx=""):
+    h = hist[hist.stat == stat][["date", "team", "pos", "f", "r", "g"]]
+    h = h.rename(columns={"team": key, "f": "f" + sfx, "r": "r" + sfx, "g": "g" + sfx})
+    return df.merge(h, on=["date", key, "pos"], how="left")
+'''
+
+# ===== propedge/mlb_events.py =====
+FILES['propedge/mlb_events.py'] = r'''"""Turn Retrosheet play-by-play into batter and pitcher game lines."""
+import re
+from collections import defaultdict
+
+NON_PA = ("NP", "SB", "CS", "PO", "WP", "PB", "BK", "OA", "DI", "FLE")
+
+
+def parse_play(ev):
+    """Return (kind, runs, outs) for one event string."""
+    ev = ev.replace("!", "").replace("#", "").replace("?", "")
+    head, _, adv = ev.partition(".")
+    basic = head.split("/")[0]
+    advs = [a for a in adv.split(";") if a]
+    runs = outs = 0
+    batter_safe = False
+    for a in advs:
+        m = re.match(r"([B123])([-X])([123H])(.*)", a)
+        if not m:
+            continue
+        frm, how, to, rest = m.groups()
+        safe = how == "-" or bool(re.search(r"\(\d*E\d", rest))
+        if frm == "B":
+            batter_safe = safe
+        if safe and to == "H" and not (frm == "B" and basic.startswith("H") and not basic.startswith("HP")):
+            runs += 1
+        if not safe:
+            outs += 1
+    if basic.startswith(NON_PA):
+        kind = None
+    elif basic.startswith("K"):
+        kind = "K"
+        if not batter_safe and not any(a.startswith("BX") for a in advs):
+            outs += 1
+    elif basic.startswith("HP"):
+        kind = "HBP"
+    elif basic.startswith("H"):
+        kind, runs = "HR", runs + 1
+    elif basic.startswith(("IW", "I", "W")):
+        kind = "BB"
+    elif basic.startswith("S"):
+        kind = "1B"
+    elif basic.startswith("D"):
+        kind = "2B"
+    elif basic.startswith("T"):
+        kind = "3B"
+    else:
+        kind = "OUT"
+        if basic[:1].isdigit() and "E" not in basic:
+            outs += len(re.findall(r"\([B123]\)", basic))
+            if not basic.endswith(")") and not batter_safe:
+                outs += 1
+    extra = basic.split("+", 1)[1] if "+" in basic else (basic if kind is None else "")
+    for part in re.split(r"[;+]", extra):
+        if part.startswith("SBH"):
+            runs += 1
+        elif part.startswith(("CS", "PO")) and not re.search(r"\(\d*E\d", part):
+            # a caught runner may also be listed in the advances
+            base = {"2": "1", "3": "2", "H": "3"}.get(part.lstrip("POCS")[:1])
+            frm = base if "CS" in part else part[2:3]
+            if not any(a.startswith(frm + "X") for a in advs if frm):
+                outs += 1
+    return kind, runs, outs
+
+
+def parse_file(text, hands):
+    """Yield (game, batter_rows, pitcher_rows). hands: player id -> (bats, throws, name)."""
+    blocks = re.split(r"(?m)^id,", text)[1:]
+    for b in blocks:
+        lines = b.splitlines()
+        info, pitcher, starter, names, side_of = {}, {}, {}, {}, {}
+        bat = defaultdict(lambda: defaultdict(int))
+        pit = defaultdict(lambda: defaultdict(int))
+        runs = [0, 0]
+        started = set()
+        for ln in lines[1:]:
+            p = ln.split(",")
+            if p[0] == "info":
+                info[p[1]] = ",".join(p[2:])
+            elif p[0] in ("start", "sub"):
+                pid, name, side = p[1], p[2].strip('"'), int(p[3])
+                names[pid], side_of[pid] = name, side
+                if p[0] == "start" and p[5] != "1":
+                    started.add(pid)
+                if p[5] == "1":
+                    pitcher[side] = pid
+                    if p[0] == "start":
+                        starter[side] = pid
+                        started.add(pid)
+            elif p[0] == "play" and len(p) >= 7:
+                side, pid = int(p[2]), p[3]
+                kind, r, o = parse_play(",".join(p[6:]))
+                runs[side] += r
+                opp = pitcher.get(1 - side)
+                pit[opp]["pit_outs"] += o
+                if kind is None:
+                    continue
+                d, q = bat[pid], pit[opp]
+                d["pa"] += 1
+                q["bf"] += 1
+                if kind in ("1B", "2B", "3B", "HR"):
+                    d["hits"] += 1
+                    q["pit_hits"] += 1
+                    d["total_bases"] += {"1B": 1, "2B": 2, "3B": 3, "HR": 4}[kind]
+                    d["home_runs"] += kind == "HR"
+                elif kind == "K":
+                    d["bat_strikeouts"] += 1
+                    q["pit_strikeouts"] += 1
+                elif kind == "BB":
+                    d["bat_walks"] += 1
+                    q["pit_walks"] += 1
+        if len(starter) < 2:
+            continue
+        teams = [info["visteam"], info["hometeam"]]
+        gid = lines[0].strip()
+        game = dict(game_id=gid, date=info["date"].replace("/", "-"), away=teams[0], home=teams[1],
+                    away_pts=runs[0], home_pts=runs[1], away_sp=starter[0], home_sp=starter[1],
+                    wp_side=side_of.get(info.get("wp", ""), -1))
+        brows, prows = [], []
+        for pid, d in bat.items():
+            if pid not in started:
+                continue
+            s = side_of[pid]
+            opp_sp = starter[1 - s]
+            b = hands.get(pid, ("R", "R"))[0]
+            if b == "B":
+                b = "L" if hands.get(opp_sp, ("R", "R"))[1] == "R" else "R"
+            brows.append(dict(player_id=pid, player=names[pid], pos=b + "HB", team=teams[s], opp=teams[1 - s],
+                              home=s, opp_sp=opp_sp, **d))
+        for s, pid in starter.items():
+            prows.append(dict(player_id=pid, player=names[pid], pos="SP", team=teams[s], opp=teams[1 - s],
+                              home=s, opp_sp="", **pit[pid]))
+        yield game, brows, prows
+'''
+
+# ===== propedge/predict.py =====
+FILES['propedge/predict.py'] = r'''"""Predictions for upcoming games. Uses the same feature code as the backtest."""
+import pickle
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+from .config import CACHE, MIN_DEF_GAMES, PARAMS, STATS
+from .data import load
+from .features import _ewm_state, rank_table
+from . import props, teams
+
+LABEL = {"rec_yds": "receiving yards", "rec_tds": "receiving TDs", "rush_yds": "rushing yards", "rush_tds": "rushing TDs",
+         "pass_yds": "passing yards", "pass_tds": "passing TDs", "pra": "pts+reb+ast"}
+
+
+def label(st):
+    return LABEL.get(st, st.replace("bat_", "").replace("pit_", "").replace("_", " "))
+
+
+def train(sport):
+    """Fit on every finished season and save."""
+    games, logs = load(sport)
+    S = props.prepare(games, logs, sport)
+    models = {}
+    for st in STATS[sport]:
+        d = props.usable(props.frame(S["df"], S["hist"], st, sport, S["env"], S["hist_sp"]), st, sport)
+        models[st] = props.fit(d[d.f.notna()], st, sport)
+    sigma = teams.fit_sigma(S["games"][S["games"].season > S["games"].season.min()])
+    with open(CACHE / f"{sport}_model.pkl", "wb") as f:
+        pickle.dump(dict(models=models, sigma=sigma), f)
+    return dict(models=models, sigma=sigma)
+
+
+def get_model(sport):
+    p = CACHE / f"{sport}_model.pkl"
+    if p.exists():
+        with open(p, "rb") as f:
+            return pickle.load(f)
+    return train(sport)
+
+
+def slate(games, date=None):
+    up = games[games.home_pts.isna()]
+    if date is None:
+        last = games[games.home_pts.notna()].date.max()
+        up = up[up.date > last - pd.Timedelta(days=1)]
+        date = up.date.min()
+    return up[up.date == pd.Timestamp(date)].drop_duplicates(["home", "away"])
+
+
+def future_rows(logs, day, sport, include=None):
+    """One blank row per recently active player for each game on the slate."""
+    win = PARAMS[sport]["active_days"]
+    last = logs.groupby("player_id").tail(1)
+    team_last = logs.groupby("team").date.max()
+    out = []
+    for g in day.itertuples():
+        for team, opp, home in ((g.home, g.away, 1), (g.away, g.home, 0)):
+            p = last[last.team == team].copy()
+            recent = p.date >= p.team.map(team_last) - pd.Timedelta(days=win)
+            if include:
+                recent |= p.player.str.lower().str.contains(include.lower(), regex=False)
+            p = p[recent]
+            p["missed_last"] = p.date < p.team.map(team_last)
+            p = p.assign(game_id=g.game_id, date=g.date, season=g.season, opp=opp, home=home)
+            if sport == "mlb":
+                sp, own = (g.away_sp, g.home_sp) if home else (g.home_sp, g.away_sp)
+                p = p[(p.pos != "SP") | (p.player_id == own)].assign(opp_sp=sp)
+                p.loc[p.pos == "SP", "opp_sp"] = ""
+            out.append(p)
+    f = pd.concat(out, ignore_index=True)
+    stats = {c for s in STATS[sport].values() for c in s[:2] if c}
+    f[list(stats)] = 0.0
+    return f
+
+
+def players(sport, day, include=None):
+    """Projection for every stat for every active player on the slate."""
+    games, logs = load(sport)
+    M = get_model(sport)
+    keep = logs[logs.season >= logs.season.max() - 1]
+    fut = future_rows(keep, day, sport, include)
+    both = pd.concat([keep, fut], ignore_index=True)
+    both["future"] = both.missed_last.notna()
+    allg = games
+    new = day[~day.game_id.isin(games.game_id)]
+    if len(new):
+        allg = pd.concat([games, new], ignore_index=True)
+    S = props.prepare(allg, both, sport)
+    out = []
+    for st in STATS[sport]:
+        d = props.frame(S["df"], S["hist"], st, sport, S["env"], S["hist_sp"])
+        d = d[d.future & (d.n_prev >= props.MIN_PREV[sport])].copy()
+        m = M["models"][st]
+        d["stat"], d["mean"] = st, props.mean_of(m, d)
+        eff = np.zeros(len(d))
+        for k in ("log_match", "log_sp"):
+            if k in m["feats"]:
+                eff += m["b"][1 + m["feats"].index(k)] * d[k].values
+        d["matchup_effect"] = np.exp(eff) - 1
+        out.append(d[["game_id", "date", "player_id", "player", "pos", "team", "opp", "home", "stat", "proj", "mean",
+                      "matchup_effect", "missed_last", "n_prev"] + (["opp_sp"] if sport == "mlb" else [])])
+    o = pd.concat(out, ignore_index=True)
+    # Where he ranks at his position, among everyone who has played in the last few weeks
+    past = S["df"][~S["df"].future]
+    cutoff = past.date.max() - pd.Timedelta(days=PARAMS[sport]["active_days"] * 2)
+    lastp = past[past.date >= cutoff].groupby("player_id").tail(1)
+    ranks = []
+    for st, (_, _, positions, _) in STATS[sport].items():
+        q = lastp[lastp.pos.isin(positions) & (lastp.n_prev >= props.MIN_PREV[sport])]
+        ranks.append(pd.DataFrame(dict(player_id=q.player_id, stat=st,
+                                       p_rank=q.groupby("pos")["b_" + st].rank(ascending=False, method="min"),
+                                       p_pct=q.groupby("pos")["b_" + st].rank(pct=True))))
+    o = o.merge(pd.concat(ranks), on=["player_id", "stat"], how="left")
+    t = S["allowed"]
+    t = t[t.date < day.date.min()]
+    cur = rank_table(t[t.season == day.season.max()], sport) if (t.season == day.season.max()).any() else None
+    if cur is not None and len(cur):
+        o = o.merge(cur[["stat", "pos", "team", "per_game", "rank_most", "teams"]].rename(columns={"team": "opp"}),
+                    on=["stat", "pos", "opp"], how="left")
+    else:
+        o["per_game"], o["rank_most"], o["teams"] = np.nan, np.nan, np.nan
+    o["ranked_team"] = o.team.isin(cur.team) if cur is not None else False
+    return o, M
+
+
+def spots(o, sport):
+    """Strong player meets weak defense (helps) or stingy defense (hurts)."""
+    floor = o.stat.map({**props.MIN_PROJ, "rec_tds": .3, "rush_tds": .35, "home_runs": .15})
+    d = o[o.p_pct.ge(.8) & (o["mean"] >= floor) & o.ranked_team.astype(bool) & ~o.missed_last.astype(bool)].copy()
+    cut = (d.teams / 6).round().clip(lower=5)
+    over = (d.rank_most <= cut) & (d.matchup_effect > .01)
+    under = (d.teams - d.rank_most < cut) & (d.matchup_effect < -.01)
+    d["matchup"] = np.where(over, "helps", np.where(under, "hurts", ""))
+    d = d[d.matchup != ""]
+    return d.reindex(d.matchup_effect.abs().sort_values(ascending=False).index)
+
+
+def chance(o_row, M, line):
+    return float(props.p_over(line, o_row["mean"], M["models"][o_row["stat"]]["spread"]))
+
+
+def game_table(sport, day):
+    games, _ = load(sport)
+    M = get_model(sport)
+    allg = games
+    new = day[~day.game_id.isin(games.game_id)]
+    if len(new):
+        allg = pd.concat([games, new], ignore_index=True)
+    g, _ = teams.run(allg, sport)
+    g = g[g.game_id.isin(day.game_id)].copy()
+    g["p_home"] = norm.cdf(g.exp_margin / M["sigma"])
+    g["exp_total"] = g.exp_home + g.exp_away
+    return g
+
+
+def team_ranks(sport, before=None):
+    """For each team and stat: rank in producing it and rank in allowing it (1 = most)."""
+    _, logs = load(sport)
+    d = logs[logs.season == logs.season.max()]
+    if before is not None:
+        d = d[d.date < pd.Timestamp(before)]
+    d = d[d.pos != "SP"]
+    cols = sorted({v[0] for k, v in STATS[sport].items() if not k.startswith("pit_") and k != "pra"})
+    t = d.groupby(["date", "game_id", "team", "opp"], as_index=False)[cols].sum().sort_values("date").reset_index(drop=True)
+    out = {}
+    for key, name in (("team", "makes"), ("opp", "allows")):
+        m, _, n = _ewm_state(t, [key], cols, PARAMS[sport]["hl_def"])
+        z = m.assign(team=t[key], n=n).groupby("team").tail(1).set_index("team")
+        z = z[z.n >= MIN_DEF_GAMES[sport]]
+        out[name] = z[cols].rank(ascending=False, method="min").astype(int)
+    return out
+
+
+def team_edges(sport, home, away, ranks=None):
+    r = ranks or team_ranks(sport)
+    out = []
+    for a, b in ((home, away), (away, home)):
+        if a not in r["makes"].index or b not in r["allows"].index:
+            continue
+        cut = max(5, round(len(r["makes"]) / 6))
+        for st in r["makes"].columns:
+            x, y = r["makes"].at[a, st], r["allows"].at[b, st]
+            if x <= cut and y <= cut:
+                out.append(f"{a} rank #{x} in {label(st)}; {b} allows #{y} most")
+    return out
+'''
+
+# ===== propedge/props.py =====
+FILES['propedge/props.py'] = r'''"""Player prop model: projection x matchup x game environment, then a chance for any line."""
+import numpy as np
+import pandas as pd
+from scipy.stats import nbinom, poisson
+
+from .config import STATS
+from .features import attach, build, matchup_history, rank_table
+from . import teams
+
+FEATS = ["log_proj", "log_match", "log_sp", "log_env", "home"]
+# Only players with a real role get a prop, so fit and test on those rows
+MIN_PROJ = {"points": 6, "rebounds": 2.5, "assists": 1.5, "threes": .7, "steals": .5, "blocks": .4, "turnovers": .8,
+            "pra": 10, "pass_yds": 120, "pass_tds": .6, "completions": 10, "interceptions": .3, "rush_yds": 15,
+            "rush_tds": .15, "carries": 4, "receptions": 1.5, "rec_yds": 15, "rec_tds": .1, "hits": .6,
+            "total_bases": .9, "home_runs": .06, "bat_strikeouts": .5, "bat_walks": .2, "pit_strikeouts": 2.5,
+            "pit_walks": .8, "pit_hits": 2.5, "pit_outs": 9}
+MIN_PREV = {"nfl": 4, "cfb": 3, "nba": 8, "cbb": 5, "mlb": 10}
+
+
+def env_table(games, sport):
+    """Expected team score for each game, as a share of the league average that day."""
+    g, _ = teams.run(games, sport)
+    e = pd.concat([g[["game_id", "home"]].set_axis(["game_id", "team"], axis=1).assign(env=g.exp_home / g.mu),
+                   g[["game_id", "away"]].set_axis(["game_id", "team"], axis=1).assign(env=g.exp_away / g.mu)])
+    return e.drop_duplicates(["game_id", "team"]), g
+
+
+def frame(df, hist, stat, sport, env, hist_sp=None):
+    col, _, positions, _ = STATS[sport][stat]
+    d = df[df.pos.isin(positions)]
+    d = attach(d, hist, stat)
+    d = d.merge(env, on=["game_id", "team"], how="left")
+    d["f_sp"] = np.nan
+    if hist_sp is not None and stat in hist_sp.stat.unique():
+        d = attach(d.drop(columns="f_sp"), hist_sp, stat, key="opp_sp", sfx="_sp")
+    d["y"], d["proj"] = d[col], d["b_" + stat].clip(lower=1e-3)
+    return add_feats(d)
+
+
+def add_feats(d):
+    d["log_proj"] = np.log(d.proj)
+    d["log_match"] = np.log(d.f.fillna(1).clip(.4, 2.5))
+    d["log_sp"] = np.log(d.f_sp.fillna(1).clip(.4, 2.5))
+    d["log_env"] = np.log(d.env.fillna(1).clip(.4, 2))
+    return d
+
+
+def usable(d, stat, sport):
+    return d[(d.proj >= MIN_PROJ[stat]) & (d.n_prev >= MIN_PREV[sport])]
+
+
+def fit_glm(d, feats=FEATS, ridge=1.0):
+    """Poisson regression of the stat on the features (Newton steps, light ridge)."""
+    X = np.column_stack([np.ones(len(d))] + [d[f].values for f in feats])
+    y = d.y.clip(lower=0).values
+    b = np.zeros(X.shape[1])
+    b[1] = 1.0
+    b[0] = np.log(y.mean() / np.exp(X @ b).mean())
+    prior = np.zeros(X.shape[1])
+    prior[1] = 1.0
+    R = np.eye(X.shape[1]) * ridge
+    R[0, 0] = 0
+    for _ in range(25):
+        mu = np.exp((X @ b).clip(-8, 8))
+        scale = max(1.0, (((y - mu) ** 2) / mu).mean())
+        H = (X.T * mu) @ X / scale + R
+        step = np.linalg.solve(H, X.T @ (y - mu) / scale - R @ (b - prior))
+        b += step
+        if np.abs(step).max() < 1e-7:
+            break
+    se = np.sqrt(np.diag(np.linalg.inv(H)))
+    return dict(feats=list(feats), b=b, se=se)
+
+
+def mean_of(m, d):
+    X = np.column_stack([np.ones(len(d))] + [d[f].values for f in m["feats"]])
+    return np.exp((X @ m["b"]).clip(-8, 8))
+
+
+def fit_spread(y, mu, kind, bins=4):
+    """How widely results scatter around the projection, by size of projection."""
+    q = np.quantile(mu, np.linspace(0, 1, bins + 1))[1:-1]
+    k = np.searchsorted(q, mu)
+    centers = [float(mu[k == i].mean()) for i in range(bins)]
+    if kind == "count":
+        a = [max(1e-4, float((((y - mu) ** 2 - mu)[k == i]).mean() / (mu[k == i] ** 2).mean())) for i in range(bins)]
+        return dict(kind=kind, centers=centers, alpha=a)
+    grid = np.linspace(.002, .998, 250)
+    return dict(kind=kind, centers=centers, q=[np.quantile((y / mu)[k == i], grid) for i in range(bins)], grid=grid)
+
+
+def p_over(line, mu, sp):
+    """Chance of finishing above the line. At a whole-number line a tie is a push, not a win."""
+    line, mu = np.broadcast_arrays(np.asarray(line, float), np.asarray(mu, float))
+    c = np.array(sp["centers"])
+    if sp["kind"] == "count":
+        a = np.interp(mu, c, sp["alpha"])
+        n = 1 / a
+        return np.where(a < 1e-3, poisson.sf(np.floor(line), mu), nbinom.sf(np.floor(line), n, n / (n + mu)))
+    each = np.stack([1 - np.interp((line + .001) / mu, q, sp["grid"], left=0, right=1) for q in sp["q"]])
+    pos = np.interp(mu, c, np.arange(len(c)))
+    lo = np.floor(pos).astype(int)
+    hi = np.minimum(lo + 1, len(c) - 1)
+    t = pos - lo
+    idx = np.arange(mu.size)
+    e = each.reshape(len(c), -1)
+    return ((1 - t.ravel()) * e[lo.ravel(), idx] + t.ravel() * e[hi.ravel(), idx]).reshape(mu.shape)
+
+
+def fit(d, stat, sport, feats=FEATS):
+    kind = STATS[sport][stat][3]
+    m = fit_glm(d, feats)
+    for f in ("log_match", "log_sp"):       # a matchup that points the wrong way is noise: leave it out
+        if f in m["feats"] and m["b"][1 + m["feats"].index(f)] < 0:
+            feats = [x for x in feats if x != f]
+            m = fit_glm(d, feats)
+    mu = mean_of(m, d)
+    m["spread"] = fit_spread(d.y.values, mu, kind)
+    m["match_exp"] = float(m["b"][1 + feats.index("log_match")]) if "log_match" in feats else 0.0
+    return m
+
+
+def prepare(games, logs, sport):
+    df = build(logs, sport)
+    env, g = env_table(games, sport)
+    hist, allowed = matchup_history(df, sport)
+    hist_sp = allowed_sp = None
+    if sport == "mlb":
+        b = df[df.pos != "SP"]
+        hist_sp, allowed_sp = matchup_history(b.assign(pos=b.pos), sport, key="opp_sp", min_games=6)
+    return dict(df=df, env=env, games=g, hist=hist, allowed=allowed,
+                hist_sp=hist_sp, allowed_sp=allowed_sp)
+'''
+
+# ===== propedge/teams.py =====
+FILES['propedge/teams.py'] = r'''"""Team ratings: each team has a scoring strength and a scoring-allowed strength, updated game by game."""
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+# lr: how fast ratings move, carry: share kept into a new season, sp: starting pitcher learning rate
+SETTINGS = {   # chosen on seasons before the test season only (see README)
+    "nfl": dict(lr=.044, carry=.70, hfa=2.1, sp=0),
+    "cfb": dict(lr=.108, carry=.85, hfa=3.4, sp=0),
+    "nba": dict(lr=.036, carry=.70, hfa=1.7, sp=0),
+    "cbb": dict(lr=.090, carry=.85, hfa=4.2, sp=0),
+    "mlb": dict(lr=.006, carry=.85, hfa=.16, sp=.02),
+}
+
+
+def run(games, sport, **over):
+    """Walk through games in order. Returns games with pre-game expected scores, and final ratings."""
+    S = {**SETTINGS[sport], **over}
+    g = games.sort_values(["date", "game_id"]).reset_index(drop=True)
+    played = g.home_pts.notna() & g.away_pts.notna()
+    off, dfn, sp, seen = {}, {}, {}, {}
+    mu = float(g.loc[played, ["home_pts", "away_pts"]].head(500).mean().mean())
+    eh, ea, ng, mus = np.zeros(len(g)), np.zeros(len(g)), np.zeros(len(g), int), np.zeros(len(g))
+    dates, pending = g.date.values, 0.0
+    has_sp = S["sp"] > 0 and "home_sp" in g
+    season = None
+    cols = ["home", "away", "home_pts", "away_pts", "season", "neutral"]
+    for i, (h, a, hp, ap, yr, neu) in enumerate(g[cols].itertuples(index=False)):
+        if i and dates[i] != dates[i - 1]:      # league average only moves once a day is over
+            mu, pending = mu + pending, 0.0
+        mus[i] = mu
+        if yr != season:
+            for d in (off, dfn):
+                for t in d:
+                    d[t] *= S["carry"]
+            seen, season = {}, yr
+        hf = 0 if neu else S["hfa"]
+        oh, oa, dh, da = off.get(h, 0), off.get(a, 0), dfn.get(h, 0), dfn.get(a, 0)
+        sh = sa = 0
+        if has_sp:
+            ph, pa = g.at[i, "home_sp"], g.at[i, "away_sp"]
+            sh, sa = sp.get(ph, 0), sp.get(pa, 0)
+        eh[i], ea[i] = mu + oh + da + hf / 2 + sa, mu + oa + dh - hf / 2 + sh
+        ng[i] = min(seen.get(h, 0), seen.get(a, 0))
+        if not played[i]:
+            continue
+        e1, e2 = hp - eh[i], ap - ea[i]
+        # learn faster early in a season, slower once a team has a track record
+        kh = S["lr"] * (1 + 1.5 / (1 + seen.get(h, 0) / 3))
+        ka = S["lr"] * (1 + 1.5 / (1 + seen.get(a, 0) / 3))
+        off[h], dfn[a] = oh + kh * e1, da + ka * e1
+        off[a], dfn[h] = oa + ka * e2, dh + kh * e2
+        if has_sp:
+            sp[pa] = sa * .995 + S["sp"] * e1
+            sp[ph] = sh * .995 + S["sp"] * e2
+        pending += 0.0008 * (e1 + e2) / 2
+        seen[h], seen[a] = seen.get(h, 0) + 1, seen.get(a, 0) + 1
+    g["exp_home"], g["exp_away"], g["min_games"], g["mu"] = eh, ea, ng, mus
+    g["exp_margin"] = eh - ea
+    return g, dict(off=off, dfn=dfn, sp=sp, mu=mu + pending, hfa=S["hfa"])
+
+
+def fit_sigma(g):
+    """Best spread of real margins around the expected margin, for win chances."""
+    d = g[g.home_pts.notna() & (g.home_pts != g.away_pts)]
+    m, w = d.exp_margin.values, (d.home_pts > d.away_pts).values
+    grid = np.linspace(.5, 2.5, 81) * np.std(d.home_pts - d.away_pts)
+    ll = [np.log(np.where(w, norm.cdf(m / s), norm.cdf(-m / s)).clip(1e-6)).mean() for s in grid]
+    return float(grid[int(np.argmax(ll))])
+
+'''
+
+# ===== requirements.txt =====
+FILES['requirements.txt'] = r'''pandas
+numpy
+scipy
+pyarrow
+pytest
+'''
+
+# ===== results/matchup_spots.csv =====
+FILES['results/matchup_spots.csv'] = r'''sport,stat,spot,player_games,expected,actual,lift,se,over_rate,expected_over
+nfl,pass_yds,elite player vs most allowed (top sixth),89,263.8974,265.6517,0.0066,0.0288,0.5281,0.4655
+nfl,pass_yds,elite player vs fewest allowed (top sixth),83,260.3904,242.0000,-0.0706,0.0302,0.3976,0.4732
+nfl,pass_yds,any player vs most allowed (top sixth),446,215.6826,224.9641,0.0430,0.0186,0.5583,0.5138
+nfl,pass_yds,any player vs fewest allowed (top sixth),398,216.9793,203.7412,-0.0610,0.0189,0.4497,0.5153
+nfl,pass_tds,elite player vs most allowed (top sixth),95,1.9272,1.7474,-0.0933,0.0613,0.4316,0.4918
+nfl,pass_tds,elite player vs fewest allowed (top sixth),92,1.8237,1.7283,-0.0523,0.0674,0.4457,0.4786
+nfl,pass_tds,any player vs most allowed (top sixth),425,1.4035,1.3835,-0.0142,0.0377,0.4447,0.4428
+nfl,pass_tds,any player vs fewest allowed (top sixth),387,1.3398,1.2765,-0.0473,0.0392,0.4444,0.4450
+nfl,completions,elite player vs most allowed (top sixth),91,23.9156,24.6044,0.0288,0.0259,0.4945,0.4704
+nfl,completions,elite player vs fewest allowed (top sixth),80,23.9001,21.5375,-0.0989,0.0288,0.3250,0.4724
+nfl,completions,any player vs most allowed (top sixth),481,19.1774,20.1227,0.0493,0.0159,0.5988,0.4602
+nfl,completions,any player vs fewest allowed (top sixth),394,19.5403,17.6980,-0.0943,0.0189,0.4162,0.4612
+nfl,interceptions,elite player vs most allowed (top sixth),84,0.7028,0.6429,-0.0853,0.1084,0.5238,0.4947
+nfl,interceptions,elite player vs fewest allowed (top sixth),84,0.7042,0.5952,-0.1547,0.1117,0.4762,0.4965
+nfl,interceptions,any player vs most allowed (top sixth),490,0.6604,0.6857,0.0384,0.0585,0.4735,0.4638
+nfl,interceptions,any player vs fewest allowed (top sixth),378,0.6601,0.5370,-0.1864,0.0571,0.4206,0.4635
+nfl,rush_yds,elite player vs most allowed (top sixth),217,68.7824,71.4562,0.0389,0.0341,0.4378,0.4304
+nfl,rush_yds,elite player vs fewest allowed (top sixth),217,68.3115,61.1705,-0.1045,0.0352,0.3687,0.4305
+nfl,rush_yds,any player vs most allowed (top sixth),1073,40.6771,44.4930,0.0938,0.0228,0.4595,0.4155
+nfl,rush_yds,any player vs fewest allowed (top sixth),1001,40.4714,35.7163,-0.1175,0.0224,0.3516,0.4154
+nfl,rush_tds,elite player vs most allowed (top sixth),144,0.6476,0.7014,0.0830,0.1056,0.4792,0.4486
+nfl,rush_tds,elite player vs fewest allowed (top sixth),155,0.6278,0.5355,-0.1471,0.0913,0.4000,0.4433
+nfl,rush_tds,any player vs most allowed (top sixth),847,0.3467,0.3707,0.0693,0.0597,0.2963,0.2761
+nfl,rush_tds,any player vs fewest allowed (top sixth),711,0.3456,0.3024,-0.1250,0.0598,0.2433,0.2741
+nfl,carries,elite player vs most allowed (top sixth),205,15.4010,16.3707,0.0630,0.0268,0.5610,0.4554
+nfl,carries,elite player vs fewest allowed (top sixth),214,15.3565,14.0888,-0.0826,0.0243,0.3879,0.4551
+nfl,carries,any player vs most allowed (top sixth),973,9.6071,10.6084,0.1042,0.0172,0.5252,0.4307
+nfl,carries,any player vs fewest allowed (top sixth),911,9.7417,8.9737,-0.0788,0.0173,0.3864,0.4312
+nfl,receptions,elite player vs most allowed (top sixth),515,5.1603,5.1650,0.0009,0.0220,0.4505,0.4558
+nfl,receptions,elite player vs fewest allowed (top sixth),466,5.1178,4.6202,-0.0972,0.0231,0.3712,0.4543
+nfl,receptions,any player vs most allowed (top sixth),2711,3.1069,3.2173,0.0355,0.0128,0.4769,0.4478
+nfl,receptions,any player vs fewest allowed (top sixth),2177,3.1894,3.0133,-0.0552,0.0135,0.4120,0.4478
+nfl,rec_yds,elite player vs most allowed (top sixth),496,60.4518,62.0585,0.0266,0.0274,0.4355,0.4377
+nfl,rec_yds,elite player vs fewest allowed (top sixth),472,61.0480,58.6568,-0.0392,0.0261,0.4322,0.4384
+nfl,rec_yds,any player vs most allowed (top sixth),2655,35.1145,36.7864,0.0476,0.0157,0.4275,0.4070
+nfl,rec_yds,any player vs fewest allowed (top sixth),2259,35.9161,34.0465,-0.0521,0.0161,0.3900,0.4081
+nfl,rec_tds,elite player vs most allowed (top sixth),413,0.3990,0.3777,-0.0533,0.0792,0.3002,0.3256
+nfl,rec_tds,elite player vs fewest allowed (top sixth),372,0.3871,0.3844,-0.0071,0.0806,0.3306,0.3182
+nfl,rec_tds,any player vs most allowed (top sixth),2169,0.2444,0.2351,-0.0379,0.0424,0.2019,0.2121
+nfl,rec_tds,any player vs fewest allowed (top sixth),1828,0.2410,0.2341,-0.0284,0.0442,0.2068,0.2097
+cfb,pass_yds,elite player vs most allowed (top sixth),165,266.5966,275.1455,0.0321,0.0234,0.5455,0.4940
+cfb,pass_yds,elite player vs fewest allowed (top sixth),141,252.4817,239.1135,-0.0529,0.0260,0.4255,0.4962
+cfb,pass_yds,any player vs most allowed (top sixth),711,214.1671,219.0098,0.0226,0.0152,0.5260,0.5026
+cfb,pass_yds,any player vs fewest allowed (top sixth),700,202.1170,190.6657,-0.0567,0.0149,0.4329,0.5039
+cfb,pass_tds,elite player vs most allowed (top sixth),138,2.0357,2.1522,0.0572,0.0584,0.4855,0.4642
+cfb,pass_tds,elite player vs fewest allowed (top sixth),175,1.7033,1.6171,-0.0506,0.0506,0.4914,0.4760
+cfb,pass_tds,any player vs most allowed (top sixth),715,1.4978,1.5636,0.0440,0.0306,0.4657,0.4346
+cfb,pass_tds,any player vs fewest allowed (top sixth),811,1.2631,1.1973,-0.0521,0.0302,0.4217,0.4395
+cfb,interceptions,elite player vs most allowed (top sixth),184,0.7558,0.8533,0.1289,0.0960,0.5272,0.5173
+cfb,interceptions,elite player vs fewest allowed (top sixth),134,0.7370,0.6045,-0.1798,0.0945,0.4328,0.5113
+cfb,interceptions,any player vs most allowed (top sixth),844,0.7044,0.7524,0.0681,0.0430,0.5142,0.4966
+cfb,interceptions,any player vs fewest allowed (top sixth),726,0.6703,0.5992,-0.1061,0.0434,0.4421,0.4819
+cfb,rush_yds,elite player vs most allowed (top sixth),459,81.0820,82.4357,0.0167,0.0273,0.4815,0.4562
+cfb,rush_yds,elite player vs fewest allowed (top sixth),561,76.4827,68.2709,-0.1074,0.0253,0.3761,0.4535
+cfb,rush_yds,any player vs most allowed (top sixth),2615,44.2006,47.4459,0.0734,0.0170,0.4394,0.4010
+cfb,rush_yds,any player vs fewest allowed (top sixth),2571,43.1010,37.3399,-0.1337,0.0172,0.3372,0.4001
+cfb,rush_tds,elite player vs most allowed (top sixth),460,0.8537,0.8804,0.0313,0.0499,0.4935,0.4694
+cfb,rush_tds,elite player vs fewest allowed (top sixth),604,0.7328,0.6474,-0.1167,0.0465,0.4073,0.4516
+cfb,rush_tds,any player vs most allowed (top sixth),2397,0.4534,0.5040,0.1114,0.0316,0.3563,0.3179
+cfb,rush_tds,any player vs fewest allowed (top sixth),2699,0.4000,0.3561,-0.1099,0.0306,0.2601,0.2908
+cfb,receptions,elite player vs most allowed (top sixth),853,4.6524,4.8476,0.0420,0.0184,0.4783,0.4563
+cfb,receptions,elite player vs fewest allowed (top sixth),831,4.6206,4.5451,-0.0163,0.0187,0.4224,0.4572
+cfb,receptions,any player vs most allowed (top sixth),4333,2.9091,3.0586,0.0514,0.0104,0.4537,0.4593
+cfb,receptions,any player vs fewest allowed (top sixth),4032,2.9096,2.8452,-0.0221,0.0101,0.4075,0.4587
+cfb,rec_yds,elite player vs most allowed (top sixth),803,61.9766,62.7347,0.0122,0.0241,0.4334,0.4337
+cfb,rec_yds,elite player vs fewest allowed (top sixth),831,60.3045,56.6209,-0.0611,0.0231,0.4079,0.4328
+cfb,rec_yds,any player vs most allowed (top sixth),4242,36.8233,38.1839,0.0369,0.0128,0.4118,0.3954
+cfb,rec_yds,any player vs fewest allowed (top sixth),4107,36.4071,34.1415,-0.0622,0.0120,0.3738,0.3950
+cfb,rec_tds,elite player vs most allowed (top sixth),593,0.4272,0.4503,0.0540,0.0613,0.3592,0.3433
+cfb,rec_tds,elite player vs fewest allowed (top sixth),715,0.3904,0.3455,-0.1150,0.0549,0.2923,0.3194
+cfb,rec_tds,any player vs most allowed (top sixth),3219,0.2783,0.2877,0.0336,0.0331,0.2445,0.2338
+cfb,rec_tds,any player vs fewest allowed (top sixth),3447,0.2588,0.2428,-0.0616,0.0312,0.2077,0.2188
+nba,points,elite player vs most allowed (top sixth),2941,22.8651,23.4580,0.0259,0.0064,0.5226,0.4583
+nba,points,elite player vs fewest allowed (top sixth),2726,22.6051,22.3734,-0.0102,0.0069,0.4633,0.4585
+nba,points,any player vs most allowed (top sixth),14731,13.1418,13.5463,0.0308,0.0041,0.4879,0.4364
+nba,points,any player vs fewest allowed (top sixth),13566,13.0087,12.7898,-0.0168,0.0042,0.4477,0.4367
+nba,rebounds,elite player vs most allowed (top sixth),2963,7.7176,7.8373,0.0155,0.0078,0.4857,0.4608
+nba,rebounds,elite player vs fewest allowed (top sixth),2693,7.6613,7.4731,-0.0246,0.0081,0.4530,0.4622
+nba,rebounds,any player vs most allowed (top sixth),15041,4.9438,5.0541,0.0223,0.0045,0.4693,0.4501
+nba,rebounds,any player vs fewest allowed (top sixth),13183,4.9383,4.7880,-0.0304,0.0048,0.4285,0.4504
+nba,assists,elite player vs most allowed (top sixth),2402,6.2830,6.5350,0.0401,0.0093,0.5058,0.4620
+nba,assists,elite player vs fewest allowed (top sixth),2292,6.1521,5.8818,-0.0439,0.0095,0.4367,0.4616
+nba,assists,any player vs most allowed (top sixth),12054,3.4463,3.6236,0.0515,0.0057,0.4855,0.4500
+nba,assists,any player vs fewest allowed (top sixth),11241,3.4203,3.2498,-0.0499,0.0059,0.4213,0.4488
+nba,threes,elite player vs most allowed (top sixth),2665,2.6921,2.7831,0.0338,0.0131,0.4717,0.4463
+nba,threes,elite player vs fewest allowed (top sixth),2382,2.7001,2.6205,-0.0295,0.0132,0.4274,0.4462
+nba,threes,any player vs most allowed (top sixth),13492,1.6711,1.7492,0.0467,0.0075,0.4523,0.4298
+nba,threes,any player vs fewest allowed (top sixth),11860,1.6798,1.6034,-0.0455,0.0076,0.4092,0.4322
+nba,steals,elite player vs most allowed (top sixth),2841,1.3123,1.4168,0.0796,0.0178,0.4294,0.3850
+nba,steals,elite player vs fewest allowed (top sixth),2518,1.2996,1.2220,-0.0597,0.0176,0.3610,0.3821
+nba,steals,any player vs most allowed (top sixth),13989,0.8991,0.9684,0.0771,0.0098,0.4891,0.4594
+nba,steals,any player vs fewest allowed (top sixth),12880,0.8864,0.8228,-0.0717,0.0097,0.4280,0.4592
+nba,blocks,elite player vs most allowed (top sixth),1687,1.3164,1.4914,0.1329,0.0263,0.4932,0.4506
+nba,blocks,elite player vs fewest allowed (top sixth),1578,1.2895,1.1420,-0.1144,0.0232,0.4170,0.4524
+nba,blocks,any player vs most allowed (top sixth),8626,0.7703,0.8583,0.1144,0.0143,0.4563,0.4191
+nba,blocks,any player vs fewest allowed (top sixth),7787,0.7638,0.6772,-0.1135,0.0136,0.3824,0.4164
+nba,turnovers,elite player vs most allowed (top sixth),2774,2.7691,2.9499,0.0653,0.0119,0.5090,0.4565
+nba,turnovers,elite player vs fewest allowed (top sixth),2362,2.7334,2.5982,-0.0494,0.0125,0.4246,0.4517
+nba,turnovers,any player vs most allowed (top sixth),14016,1.6053,1.7405,0.0842,0.0075,0.4918,0.4465
+nba,turnovers,any player vs fewest allowed (top sixth),11547,1.5992,1.4804,-0.0743,0.0078,0.4098,0.4469
+nba,pra,elite player vs most allowed (top sixth),3039,34.4027,34.9806,0.0168,0.0050,0.5225,0.4670
+nba,pra,elite player vs fewest allowed (top sixth),2785,34.0812,33.6679,-0.0121,0.0055,0.4686,0.4674
+nba,pra,any player vs most allowed (top sixth),15263,20.6873,21.2414,0.0268,0.0034,0.4973,0.4482
+nba,pra,any player vs fewest allowed (top sixth),13897,20.5439,20.0816,-0.0225,0.0035,0.4528,0.4484
+cbb,points,elite player vs most allowed (top sixth),7401,16.0896,16.4463,0.0222,0.0050,0.5052,0.4502
+cbb,points,elite player vs fewest allowed (top sixth),7925,15.5787,14.9142,-0.0427,0.0049,0.4425,0.4494
+cbb,points,any player vs most allowed (top sixth),36532,10.7991,11.2309,0.0400,0.0027,0.4929,0.4336
+cbb,points,any player vs fewest allowed (top sixth),38674,10.4989,10.0301,-0.0447,0.0026,0.4298,0.4327
+cbb,rebounds,elite player vs most allowed (top sixth),8127,6.5416,6.8282,0.0438,0.0054,0.4988,0.4575
+cbb,rebounds,elite player vs fewest allowed (top sixth),7831,6.3055,5.9510,-0.0562,0.0052,0.4150,0.4565
+cbb,rebounds,any player vs most allowed (top sixth),39126,4.3542,4.5752,0.0508,0.0030,0.4868,0.4493
+cbb,rebounds,any player vs fewest allowed (top sixth),41036,4.1817,3.9593,-0.0532,0.0028,0.4162,0.4482
+cbb,assists,elite player vs most allowed (top sixth),4193,4.2953,4.6988,0.0939,0.0090,0.5280,0.4566
+cbb,assists,elite player vs fewest allowed (top sixth),4813,4.2179,3.8194,-0.0945,0.0076,0.3898,0.4525
+cbb,assists,any player vs most allowed (top sixth),21185,2.6734,2.9649,0.1090,0.0051,0.5074,0.4484
+cbb,assists,any player vs fewest allowed (top sixth),23579,2.5921,2.3374,-0.0983,0.0045,0.3941,0.4465
+cbb,threes,elite player vs most allowed (top sixth),5864,2.2772,2.4935,0.0950,0.0103,0.4891,0.4365
+cbb,threes,elite player vs fewest allowed (top sixth),5711,2.2212,2.0247,-0.0885,0.0091,0.4027,0.4406
+cbb,threes,any player vs most allowed (top sixth),29366,1.4204,1.5929,0.1214,0.0059,0.4768,0.4309
+cbb,threes,any player vs fewest allowed (top sixth),29326,1.3898,1.2551,-0.0969,0.0053,0.3929,0.4321
+cbb,steals,elite player vs most allowed (top sixth),8290,1.3967,1.4965,0.0714,0.0102,0.4407,0.4061
+cbb,steals,elite player vs fewest allowed (top sixth),7981,1.3789,1.2748,-0.0755,0.0098,0.3744,0.4059
+cbb,steals,any player vs most allowed (top sixth),39479,0.9139,0.9910,0.0844,0.0059,0.4760,0.4477
+cbb,steals,any player vs fewest allowed (top sixth),40693,0.8891,0.8163,-0.0818,0.0054,0.4213,0.4484
+cbb,blocks,elite player vs most allowed (top sixth),3798,1.3769,1.5108,0.0972,0.0165,0.4537,0.4122
+cbb,blocks,elite player vs fewest allowed (top sixth),3510,1.3032,1.1766,-0.0971,0.0153,0.3812,0.4112
+cbb,blocks,any player vs most allowed (top sixth),18264,0.7805,0.8565,0.0974,0.0098,0.4362,0.4066
+cbb,blocks,any player vs fewest allowed (top sixth),17758,0.7501,0.6857,-0.0859,0.0091,0.3792,0.4053
+cbb,turnovers,elite player vs most allowed (top sixth),9688,2.2869,2.5821,0.1291,0.0076,0.5306,0.4483
+cbb,turnovers,elite player vs fewest allowed (top sixth),8003,2.2729,2.0292,-0.1072,0.0075,0.3811,0.4475
+cbb,turnovers,any player vs most allowed (top sixth),46737,1.4734,1.6792,0.1397,0.0046,0.5075,0.4434
+cbb,turnovers,any player vs fewest allowed (top sixth),42046,1.4465,1.2948,-0.1049,0.0043,0.3939,0.4429
+cbb,pra,elite player vs most allowed (top sixth),7175,24.3238,24.8127,0.0201,0.0040,0.5185,0.4617
+cbb,pra,elite player vs fewest allowed (top sixth),8272,23.4654,22.5759,-0.0379,0.0038,0.4463,0.4605
+cbb,pra,any player vs most allowed (top sixth),36681,16.9152,17.6076,0.0409,0.0023,0.5142,0.4478
+cbb,pra,any player vs fewest allowed (top sixth),39603,16.4923,15.7584,-0.0445,0.0022,0.4366,0.4469
+mlb,hits,elite player vs most allowed (top sixth),5511,1.0607,1.1011,0.0380,0.0126,0.3546,0.3392
+mlb,hits,elite player vs fewest allowed (top sixth),4295,1.0338,0.9986,-0.0340,0.0137,0.3909,0.3860
+mlb,hits,any player vs most allowed (top sixth),30197,0.9007,0.9344,0.0374,0.0068,0.5508,0.5170
+mlb,hits,any player vs fewest allowed (top sixth),18653,0.8964,0.8806,-0.0177,0.0078,0.5425,0.5248
+mlb,total_bases,elite player vs most allowed (top sixth),5479,1.8276,1.8759,0.0264,0.0155,0.4280,0.4292
+mlb,total_bases,elite player vs fewest allowed (top sixth),4354,1.7731,1.6805,-0.0522,0.0164,0.3999,0.4240
+mlb,total_bases,any player vs most allowed (top sixth),29873,1.4989,1.5481,0.0328,0.0080,0.3766,0.3731
+mlb,total_bases,any player vs fewest allowed (top sixth),18640,1.4884,1.4467,-0.0280,0.0092,0.3528,0.3719
+mlb,home_runs,elite player vs most allowed (top sixth),4953,0.1978,0.2045,0.0342,0.0329,0.1851,0.1790
+mlb,home_runs,elite player vs fewest allowed (top sixth),4139,0.1937,0.1841,-0.0495,0.0337,0.1708,0.1757
+mlb,home_runs,any player vs most allowed (top sixth),25970,0.1331,0.1392,0.0457,0.0183,0.1298,0.1236
+mlb,home_runs,any player vs fewest allowed (top sixth),18841,0.1323,0.1214,-0.0820,0.0193,0.1149,0.1229
+mlb,bat_strikeouts,elite player vs most allowed (top sixth),6099,1.1948,1.2294,0.0289,0.0101,0.3684,0.3442
+mlb,bat_strikeouts,elite player vs fewest allowed (top sixth),3824,1.1610,1.1281,-0.0283,0.0125,0.3381,0.3457
+mlb,bat_strikeouts,any player vs most allowed (top sixth),32359,0.9050,0.9505,0.0503,0.0056,0.5204,0.4744
+mlb,bat_strikeouts,any player vs fewest allowed (top sixth),18300,0.8968,0.8585,-0.0427,0.0071,0.4816,0.4754
+mlb,bat_walks,elite player vs most allowed (top sixth),5594,0.4833,0.5399,0.1169,0.0201,0.4289,0.3811
+mlb,bat_walks,elite player vs fewest allowed (top sixth),3938,0.4730,0.4236,-0.1046,0.0217,0.3540,0.3743
+mlb,bat_walks,any player vs most allowed (top sixth),28396,0.3428,0.3840,0.1202,0.0113,0.3203,0.2863
+mlb,bat_walks,any player vs fewest allowed (top sixth),18075,0.3344,0.3067,-0.0828,0.0130,0.2663,0.2801
+mlb,pit_strikeouts,elite player vs most allowed (top sixth),499,6.4398,6.6934,0.0394,0.0177,0.5371,0.4715
+mlb,pit_strikeouts,elite player vs fewest allowed (top sixth),434,6.4077,5.8618,-0.0852,0.0186,0.3986,0.4723
+mlb,pit_strikeouts,any player vs most allowed (top sixth),2585,5.0904,5.4785,0.0762,0.0092,0.5435,0.4649
+mlb,pit_strikeouts,any player vs fewest allowed (top sixth),2136,5.0568,4.4443,-0.1211,0.0096,0.3666,0.4671
+mlb,pit_walks,elite player vs most allowed (top sixth),508,2.1491,2.2795,0.0607,0.0292,0.4508,0.4208
+mlb,pit_walks,elite player vs fewest allowed (top sixth),415,2.0946,1.9470,-0.0705,0.0286,0.4096,0.4409
+mlb,pit_walks,any player vs most allowed (top sixth),2587,1.7118,1.8864,0.1020,0.0151,0.5273,0.4611
+mlb,pit_walks,any player vs fewest allowed (top sixth),2147,1.6753,1.5845,-0.0542,0.0156,0.4369,0.4603
+mlb,pit_hits,elite player vs most allowed (top sixth),495,5.5487,5.8949,0.0624,0.0183,0.5636,0.4755
+mlb,pit_hits,elite player vs fewest allowed (top sixth),439,5.5455,5.4260,-0.0216,0.0195,0.4396,0.4745
+mlb,pit_hits,any player vs most allowed (top sixth),2570,5.0537,5.1887,0.0267,0.0085,0.4984,0.4675
+mlb,pit_hits,any player vs fewest allowed (top sixth),2131,5.0612,4.9427,-0.0234,0.0093,0.4496,0.4656
+mlb,pit_outs,elite player vs most allowed (top sixth),521,17.7910,17.6718,-0.0067,0.0093,0.5566,0.4847
+mlb,pit_outs,elite player vs fewest allowed (top sixth),444,17.7061,17.2410,-0.0263,0.0096,0.4932,0.4831
+mlb,pit_outs,any player vs most allowed (top sixth),2621,16.1856,16.3621,0.0109,0.0046,0.5662,0.4830
+mlb,pit_outs,any player vs fewest allowed (top sixth),2174,16.1164,15.8206,-0.0184,0.0050,0.5092,0.4824
+'''
+
+# ===== results/nfl_vs_closing_line.csv =====
+FILES['results/nfl_vs_closing_line.csv'] = r'''weight_on_model,games,log_loss,bets,roi,roi_se
+0.0000,4037,0.6094,0,,
+0.1000,4037,0.6100,350,-0.0686,0.0954
+0.2500,4037,0.6115,1430,-0.0785,0.0399
+0.5000,4037,0.6156,2410,-0.0754,0.0285
+1.0000,4037,0.6307,3110,-0.0659,0.0239
+'''
+
+# ===== results/prop_calibration.csv =====
+FILES['results/prop_calibration.csv'] = r'''sport,bin,props,predicted,actual
+cbb,"(0.5, 0.55]",166445,0.5256,0.5152
+cbb,"(0.55, 0.6]",167038,0.5739,0.5570
+cbb,"(0.6, 0.65]",88108,0.6212,0.6084
+cbb,"(0.65, 0.7]",41186,0.6730,0.6633
+cbb,"(0.7, 0.8]",26054,0.7261,0.7123
+cbb,"(0.8, 1.0]",66,0.8145,0.7576
+cfb,"(0.5, 0.55]",12587,0.5228,0.5208
+cfb,"(0.55, 0.6]",11957,0.5754,0.5701
+cfb,"(0.6, 0.65]",14573,0.6244,0.6286
+cfb,"(0.65, 0.7]",4529,0.6705,0.6728
+cfb,"(0.7, 0.8]",6691,0.7514,0.7522
+cfb,"(0.8, 1.0]",6538,0.8424,0.8412
+mlb,"(0.5, 0.55]",59025,0.5256,0.5329
+mlb,"(0.55, 0.6]",74533,0.5760,0.5912
+mlb,"(0.6, 0.65]",70201,0.6224,0.6396
+mlb,"(0.65, 0.7]",46300,0.6754,0.6732
+mlb,"(0.7, 0.8]",66124,0.7397,0.7355
+mlb,"(0.8, 1.0]",75646,0.8751,0.8743
+nba,"(0.5, 0.55]",63084,0.5259,0.5209
+nba,"(0.55, 0.6]",61988,0.5731,0.5600
+nba,"(0.6, 0.65]",27089,0.6207,0.6181
+nba,"(0.65, 0.7]",12802,0.6727,0.6704
+nba,"(0.7, 0.8]",7006,0.7227,0.7194
+nba,"(0.8, 1.0]",6,0.8118,0.6667
+nfl,"(0.5, 0.55]",5049,0.5257,0.5187
+nfl,"(0.55, 0.6]",5915,0.5742,0.5730
+nfl,"(0.6, 0.65]",4094,0.6219,0.6192
+nfl,"(0.65, 0.7]",1161,0.6700,0.6546
+nfl,"(0.7, 0.8]",1937,0.7555,0.7445
+nfl,"(0.8, 1.0]",2506,0.8448,0.8516
+'''
+
+# ===== results/prop_model.csv =====
+FILES['results/prop_model.csv'] = r'''sport,stat,player_games,mae_model,mae_no_matchup,log_loss_model,log_loss_no_matchup,constant_log_loss,matchup_strength,matchup_z,pitcher_strength,pitcher_z
+nfl,pass_yds,766,68.3552,68.4672,0.6890,0.6903,0.6908,0.2900,2.3996,0.0000,0.0000
+nfl,pass_tds,783,0.9571,0.9571,0.6691,0.6691,0.6841,-0.0981,-0.6493,0.0000,0.0000
+nfl,completions,785,5.6215,5.6565,0.6932,0.6962,0.6930,0.3994,3.4225,0.0000,0.0000
+nfl,interceptions,810,0.6711,0.6749,0.6829,0.6854,0.6885,0.2485,1.9019,0.0000,0.0000
+nfl,rush_yds,1860,22.6703,22.6566,0.6742,0.6737,0.6753,0.6626,7.2538,0.0000,0.0000
+nfl,rush_tds,1535,0.4837,0.4836,0.5808,0.5806,0.6009,0.2688,2.6208,0.0000,0.0000
+nfl,carries,1722,3.9584,3.9442,0.6914,0.6892,0.6888,0.6097,5.4355,0.0000,0.0000
+nfl,receptions,4295,1.5233,1.5269,0.6781,0.6793,0.6841,0.4072,5.3825,0.0000,0.0000
+nfl,rec_yds,4241,21.5539,21.5679,0.6725,0.6729,0.6741,0.4112,4.8558,0.0000,0.0000
+nfl,rec_tds,3865,0.3598,0.3599,0.4900,0.4901,0.5103,0.0418,0.4659,0.0000,0.0000
+cfb,pass_yds,2044,68.2227,68.2227,0.6931,0.6931,0.6931,-0.0315,-0.3160,0.0000,0.0000
+cfb,pass_tds,2255,0.9194,0.9192,0.6639,0.6641,0.6851,0.1338,1.2247,0.0000,0.0000
+cfb,interceptions,2302,0.7009,0.7026,0.6846,0.6859,0.6891,0.1472,1.5271,0.0000,0.0000
+cfb,rush_yds,7673,27.6042,27.6613,0.6647,0.6659,0.6672,0.3421,5.9178,0.0000,0.0000
+cfb,rush_tds,7504,0.5072,0.5073,0.5791,0.5800,0.6140,0.2575,3.6171,0.0000,0.0000
+cfb,receptions,12546,1.4003,1.4017,0.6771,0.6776,0.6852,0.2955,3.9176,0.0000,0.0000
+cfb,rec_yds,12251,22.3463,22.3347,0.6730,0.6728,0.6744,0.4657,5.6897,0.0000,0.0000
+cfb,rec_tds,10300,0.3857,0.3852,0.5089,0.5089,0.5264,0.2719,3.2153,0.0000,0.0000
+nba,points,23808,5.0519,5.0618,0.6894,0.6904,0.6903,0.6658,11.3114,0.0000,0.0000
+nba,rebounds,23292,2.0680,2.0731,0.6819,0.6833,0.6874,0.5230,9.6561,0.0000,0.0000
+nba,assists,20082,1.6104,1.6142,0.6798,0.6804,0.6881,0.8872,16.2160,0.0000,0.0000
+nba,threes,21787,1.0993,1.1009,0.6668,0.6677,0.6816,0.5812,10.8330,0.0000,0.0000
+nba,steals,23581,0.7866,0.7877,0.6689,0.6697,0.6881,0.5448,10.1332,0.0000,0.0000
+nba,blocks,13399,0.7366,0.7391,0.6640,0.6654,0.6808,0.7093,12.7627,0.0000,0.0000
+nba,turnovers,21628,1.0060,1.0088,0.6688,0.6707,0.6896,0.7331,15.6381,0.0000,0.0000
+nba,pra,24398,6.4450,6.4632,0.6902,0.6916,0.6914,0.7570,14.0486,0.0000,0.0000
+cbb,points,68885,4.8255,4.8377,0.6915,0.6922,0.6910,0.6186,25.7832,0.0000,0.0000
+cbb,rebounds,71477,1.9729,1.9800,0.6815,0.6834,0.6874,0.6294,29.4819,0.0000,0.0000
+cbb,assists,40799,1.4563,1.4649,0.6797,0.6823,0.6894,0.8401,34.3461,0.0000,0.0000
+cbb,threes,54217,1.0430,1.0462,0.6681,0.6697,0.6854,0.6967,29.8581,0.0000,0.0000
+cbb,steals,73163,0.7911,0.7925,0.6700,0.6709,0.6879,0.5276,21.5386,0.0000,0.0000
+cbb,blocks,32400,0.7511,0.7529,0.6595,0.6604,0.6757,0.4474,16.2351,0.0000,0.0000
+cbb,turnovers,78086,0.9611,0.9656,0.6647,0.6677,0.6886,0.8279,44.9427,0.0000,0.0000
+cbb,pra,69870,6.0189,6.0419,0.6918,0.6933,0.6922,0.7225,34.5450,0.0000,0.0000
+mlb,hits,73855,0.6836,0.6836,0.6571,0.6576,0.6886,0.3782,4.1978,0.4425,4.6798
+mlb,total_bases,74154,1.3537,1.3541,0.6471,0.6474,0.6528,0.3112,3.5691,0.3758,4.0496
+mlb,home_runs,70384,0.2270,0.2270,0.3653,0.3654,0.3726,0.1662,1.7365,0.3007,3.0137
+mlb,bat_strikeouts,73426,0.6720,0.6729,0.6559,0.6580,0.6930,0.2961,3.5631,1.1695,14.1741
+mlb,bat_walks,70836,0.4742,0.4750,0.5950,0.5961,0.6086,0.5360,7.1591,0.8966,10.3308
+mlb,pit_strikeouts,7287,1.8133,1.8274,0.6778,0.6831,0.6897,1.1805,14.1816,0.0000,0.0000
+mlb,pit_walks,7290,0.9957,0.9992,0.6777,0.6794,0.6929,0.8113,6.6546,0.0000,0.0000
+mlb,pit_hits,7287,1.7246,1.7253,0.6880,0.6882,0.6926,0.6543,4.9328,0.0000,0.0000
+mlb,pit_outs,7310,2.8307,2.8342,0.6921,0.6929,0.6924,0.4242,3.0541,0.0000,0.0000
+'''
+
+# ===== results/team_calibration.csv =====
+FILES['results/team_calibration.csv'] = r'''bin,games,predicted,actual,sport
+"(0.5, 0.55]",105,0.5257,0.5333,nfl
+"(0.55, 0.6]",92,0.5752,0.5217,nfl
+"(0.6, 0.65]",96,0.6230,0.5625,nfl
+"(0.65, 0.7]",79,0.6762,0.6582,nfl
+"(0.7, 0.8]",96,0.7502,0.7917,nfl
+"(0.8, 0.9]",36,0.8363,0.8333,nfl
+"(0.9, 1.0]",2,0.9084,1.0000,nfl
+"(0.5, 0.55]",440,0.5256,0.5159,cfb
+"(0.55, 0.6]",438,0.5750,0.5525,cfb
+"(0.6, 0.65]",482,0.6249,0.6079,cfb
+"(0.65, 0.7]",485,0.6741,0.6474,cfb
+"(0.7, 0.8]",938,0.7499,0.7452,cfb
+"(0.8, 0.9]",877,0.8499,0.8586,cfb
+"(0.9, 1.0]",1083,0.9570,0.9603,cfb
+"(0.5, 0.55]",293,0.5259,0.5222,nba
+"(0.55, 0.6]",279,0.5749,0.6129,nba
+"(0.6, 0.65]",263,0.6243,0.6122,nba
+"(0.65, 0.7]",249,0.6750,0.6546,nba
+"(0.7, 0.8]",388,0.7478,0.7655,nba
+"(0.8, 0.9]",253,0.8428,0.8063,nba
+"(0.9, 1.0]",54,0.9193,0.8889,nba
+"(0.5, 0.55]",839,0.5255,0.5173,cbb
+"(0.55, 0.6]",909,0.5743,0.5622,cbb
+"(0.6, 0.65]",859,0.6247,0.5786,cbb
+"(0.65, 0.7]",811,0.6749,0.6523,cbb
+"(0.7, 0.8]",1747,0.7501,0.7298,cbb
+"(0.8, 0.9]",1641,0.8489,0.8367,cbb
+"(0.9, 1.0]",2249,0.9608,0.9684,cbb
+"(0.5, 0.55]",2139,0.5245,0.5217,mlb
+"(0.55, 0.6]",1526,0.5735,0.5505,mlb
+"(0.6, 0.65]",803,0.6217,0.6139,mlb
+"(0.65, 0.7]",293,0.6707,0.6826,mlb
+"(0.7, 0.8]",95,0.7255,0.7579,mlb
+'''
+
+# ===== results/team_mismatch.csv =====
+FILES['results/team_mismatch.csv'] = r'''sport,test_games,log_loss_ratings,log_loss_with_mismatches,accuracy_ratings,accuracy_with_mismatches
+nfl,381,0.6353,0.6347,0.6168,0.6115
+cfb,1151,0.5682,0.5663,0.6959,0.6985
+nba,1464,0.6113,0.6114,0.6742,0.6824
+cbb,5955,0.5476,0.5476,0.7018,0.7033
+mlb,4244,0.6804,0.6810,0.5575,0.5537
+'''
+
+# ===== results/team_model.csv =====
+FILES['results/team_model.csv'] = r'''sport,games,accuracy,log_loss,home_only_log_loss,market_accuracy,market_log_loss,model_log_loss_same_games,blend_log_loss
+nfl,506,0.6285,0.6290,0.6934,0.6660,0.6097,0.6290,0.6151
+cfb,4743,0.7523,0.4850,0.6780,,,,
+nba,1779,0.6728,0.6077,0.6900,,,,
+cbb,9055,0.7506,0.4796,0.6166,,,,
+mlb,4856,0.5603,0.6801,0.6911,,,,
+'''
+
+# ===== tests/test_propedge.py =====
+FILES['tests/test_propedge.py'] = r'''import numpy as np
+import pandas as pd
+import pytest
+
+from propedge import betting, props, teams
+from propedge.config import CACHE
+from propedge.mlb_events import parse_play
+
+
+@pytest.mark.parametrize("ev,kind,runs,outs", [
+    ("63/G6", "OUT", 0, 1), ("K", "K", 0, 1), ("HR/F78XD", "HR", 1, 0), ("D8/L78XD+.3-H;1-H", "2B", 2, 0),
+    ("54(1)/FO/G56.B-1", "OUT", 0, 1), ("64(1)3/GDP", "OUT", 0, 2), ("K+WP.B-1", "K", 0, 0), ("SB2", None, 0, 0),
+    ("CS2(26)", None, 0, 1), ("W.2-3;1-2", "BB", 0, 0), ("WP.3-H", None, 1, 0), ("E6", "OUT", 0, 0),
+    ("S7/L7.2XH(72)", "1B", 0, 1), ("S7/L7.2XH(7E2)", "1B", 1, 0), ("HP", "HBP", 0, 0), ("HR/F7.1-H;B-H", "HR", 2, 0)])
+def test_parse_play(ev, kind, runs, outs):
+    assert parse_play(ev) == (kind, runs, outs)
+
+
+def test_costs_and_ev():
+    assert betting.cost_kalshi(50) == pytest.approx(.5175)
+    assert betting.cost_american(-110) == pytest.approx(110 / 210)
+    assert betting.cost_american(150) == pytest.approx(.4)
+    e = betting.evaluate(.60, 50, 50, weight=1)
+    assert e["ev"] == pytest.approx(.6 / .5175 - 1) and e["units"] == pytest.approx(min(1, .25 * (.0825) / .4825 / .02))
+    assert not betting.evaluate(.50, 50, 50)["qualifies"]
+    assert betting.evaluate(.9, -110, -110, "american", weight=0)["ev"] < 0
+    for c in (10, 50, 88):
+        assert betting.price_from_cost(betting.cost_kalshi(c), "kalshi") == pytest.approx(c)
+    with pytest.raises(ValueError):
+        betting.evaluate(.5, -110)
+
+
+def test_p_over_is_sane():
+    c = dict(kind="count", centers=[1, 5, 10, 20], alpha=[.1] * 4)
+    p = props.p_over(np.arange(0, 40) + .5, np.full(40, 10.0), c)
+    assert (np.diff(p) <= 0).all() and .4 < p[9] < .6
+    # over 9.5 must include exactly 10; over 10 must not
+    assert props.p_over(9.5, 10., c) > props.p_over(10, 10., c)
+
+
+def _logs():
+    f = CACHE / "nba_logs.parquet"
+    if not f.exists():
+        pytest.skip("run 'python -m propedge update nba' first")
+    x = pd.read_parquet(f)
+    return x[x.season >= x.season.max() - 1], pd.read_parquet(CACHE / "nba_games.parquet")
+
+
+def test_no_future_leakage():
+    """Scrambling everything from a date onward must not change any prediction made before it, or on it."""
+    logs, games = _logs()
+    day = sorted(logs.date.unique())[-15]
+    stats = ["points", "threes", "rebounds", "assists", "steals", "blocks", "turnovers", "pra", "minutes"]
+    bad, bg = logs.copy(), games.copy()
+    m = bad.date >= day
+    bad.loc[m, stats] = bad.loc[m, stats].sample(frac=1, random_state=1).values * 3
+    gm = (bg.date >= day) & bg.home_pts.notna()
+    bg.loc[gm, "home_pts"] += 40
+    A, B = props.prepare(games, logs, "nba"), props.prepare(bg, bad, "nba")
+    for st in ("points", "threes"):
+        a = props.frame(A["df"], A["hist"], st, "nba", A["env"])
+        b = props.frame(B["df"], B["hist"], st, "nba", B["env"])
+        k = a.date <= day
+        for c in ("proj", "f", "r", "env", "n_prev"):
+            np.testing.assert_allclose(a.loc[k, c].astype(float), b.loc[k, c].astype(float), rtol=1e-6, equal_nan=True, err_msg=c)
+
+
+def test_team_model_learns():
+    rng = np.random.default_rng(0)
+    q = dict(A=8, B=3, C=-3, D=-8)
+    rows = []
+    for i in range(600):
+        h, a = rng.choice(list(q), 2, replace=False)
+        rows.append(dict(game_id=str(i), date=pd.Timestamp("2025-01-01") + pd.Timedelta(days=i // 4), season=2025, home=h, away=a,
+                         neutral=0, home_pts=110 + q[h] / 2 - q[a] / 2 + rng.normal(0, 8), away_pts=110 + q[a] / 2 - q[h] / 2 + rng.normal(0, 8)))
+    _, r = teams.run(pd.DataFrame(rows), "nba")
+    s = {t: r["off"][t] - r["dfn"][t] for t in q}
+    assert s["A"] > s["B"] > s["C"] > s["D"]
+'''
+
+if __name__ == "__main__":
+    for name, text in FILES.items():
+        path = Path("propedge") / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    print(f"Unpacked {len(FILES)} files into ./propedge. Next: cd propedge && pip install -r requirements.txt")

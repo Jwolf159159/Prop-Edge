@@ -1,0 +1,6 @@
+sport,games,accuracy,log_loss,home_only_log_loss,market_accuracy,market_log_loss,model_log_loss_same_games,blend_log_loss
+nfl,506,0.6285,0.6290,0.6934,0.6660,0.6097,0.6290,0.6151
+cfb,4743,0.7523,0.4850,0.6780,,,,
+nba,1779,0.6728,0.6077,0.6900,,,,
+cbb,9055,0.7506,0.4796,0.6166,,,,
+mlb,4856,0.5603,0.6801,0.6911,,,,
